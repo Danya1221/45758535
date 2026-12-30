@@ -172,10 +172,10 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.send.assert_not_awaited()
         self.notify.assert_not_awaited()
 
-    async def test_owner_notice_failure_is_recorded_and_pauses_new_replies(self):
+    async def test_owner_notice_failure_is_recorded_without_disabling_new_replies(self):
         self.notify.return_value = False
         self.assertEqual(await self.flow.process(self.message(), self.sender), 'notice_failed')
-        self.assertFalse(self.store.get('active'))
+        self.assertTrue(self.store.get('active'))
         self.send.assert_not_awaited()
         held = self.store.holds(77, 88, self.quote_id)[0]
         self.assertEqual((held['status'], held['detail']), ('uncertain', 'owner_notification_failed'))

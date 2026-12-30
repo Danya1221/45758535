@@ -9,6 +9,7 @@ from .catalog import build_reply, find_products
 from .storage import Store
 from .pricing import price_products
 from .offer_selection import select_offers
+from . import reply_guard
 
 
 @dataclass(frozen=True)
@@ -25,10 +26,14 @@ class Incoming:
 
 
 class SendFailure(Exception):
-    def __init__(self, reason: str, uncertain: bool = False, *, pause: bool = True):
+    def __init__(self, reason: str, uncertain: bool = False, *, pause: bool = True,
+                 wait_seconds: int | None = None, transient: bool = False, restricted: bool = False):
         super().__init__(reason)
         self.uncertain = uncertain
         self.pause = pause
+        self.wait_seconds = wait_seconds
+        self.transient = transient
+        self.restricted = restricted
 
 
 class Engine:
@@ -53,6 +58,8 @@ class Engine:
                 return 'excluded'
             if not self.store.get('active', False):
                 return "paused"
+            if reason := reply_guard.blocked(self.store, now, message.timestamp):
+                return reason
             if not self.store.get('price_ready', True) and not self.store.quotable_products():
                 return "price_unavailable"
             if message.chat_id not in self.store.chats():
@@ -79,6 +86,8 @@ class Engine:
                 if not -30 <= now - message.timestamp <= self.max_age:
                     return 'old'
             # Pause, chat removal or inventory updates may happen while matching.
+            if reason := reply_guard.blocked(self.store, self.clock(), message.timestamp):
+                return reason
             if (not self.store.get('active', False) or message.chat_id not in self.store.chats()
                     or version != self.store.get('catalog_version', 0)
                     or pricing_version != self.store.get('pricing_version', 0)
@@ -110,13 +119,20 @@ class Engine:
                 if str(exc) == 'excluded':
                     self.store.finish(message.chat_id, message.message_id, 'cancelled', 'excluded')
                     return 'excluded'
-                self.store.finish(message.chat_id, message.message_id, 'uncertain' if exc.uncertain else 'failed', str(exc))
-                if exc.uncertain or exc.pause:
+                # Set the guard before marking the delivery complete. Never retry
+                # the original message, even when only some parts may have arrived.
+                if exc.restricted:
+                    reply_guard.restrict(self.store, account_id, self.clock())
+                elif exc.wait_seconds is not None:
+                    reply_guard.defer(self.store, account_id, self.clock(), exc.wait_seconds, 'telegram_wait')
+                elif exc.transient:
+                    reply_guard.defer(self.store, account_id, self.clock(), 30, 'network_wait')
+                elif exc.uncertain or exc.pause:
                     self.store.set('active', False)
+                self.store.finish(message.chat_id, message.message_id, 'uncertain' if exc.uncertain else 'failed', str(exc))
                 return "uncertain" if exc.uncertain else "failed"
             except asyncio.CancelledError:
                 self.store.finish(message.chat_id, message.message_id, 'uncertain', 'cancelled_during_send')
-                self.store.set('active', False)
                 raise
             except Exception:
                 # Unknown errors may happen after Telegram has accepted the message.

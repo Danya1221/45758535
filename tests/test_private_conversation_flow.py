@@ -13,6 +13,7 @@ from aiogram import Bot
 from telethon import events, types
 
 from catalog_bot.app import Application, Config
+from catalog_bot import reply_guard
 from catalog_bot.catalog import Product
 from catalog_bot.storage import Store
 from tests import test_app as bot_helpers
@@ -71,6 +72,54 @@ class PrivateConversationFlowTests(unittest.IsolatedAsyncioTestCase):
         update = types.UpdateNewMessage(message=message, pts=20, pts_count=1)
         update._entities = {sender: types.User(id=sender, first_name='Илья', access_hash=800, username=username)}
         return update
+
+    def clearance(self, **kw):
+        update = self.update(kw.pop("text", "Good news, no limits are currently applied to your account. "
+                                          "You’re free as a bird!"), sender=100, **kw)
+        update._entities[100] = types.User(id=100, bot=True, verified=True, username='SpamBot', access_hash=900)
+        return update
+
+    async def test_only_direct_verified_clear_signal_resumes_after_restriction(self):
+        reply_guard.restrict(self.store, 77, time.time() - 10)
+        wrong = self.clearance(number=400)
+        wrong._entities[100].username = 'AnotherBot'
+        unverified = self.clearance(number=401)
+        unverified._entities[100].verified = False
+        forwarded = self.clearance(number=402)
+        forwarded.message.fwd_from = types.MessageFwdHeader(date=datetime.now(timezone.utc))
+        old = self.clearance(number=403)
+        old.message.date = datetime.fromtimestamp(time.time() - 30, timezone.utc)
+        for event in (wrong, unverified, forwarded, old, self.clearance(number=404, group=True),
+                      self.clearance(number=405, text='Your appeal was received.'),
+                      self.clearance(number=406, text='Your account is limited.')):
+            await self.client._dispatch_update(event)
+            self.assertEqual(reply_guard.blocked(self.store, time.time()), 'restricted')
+        await self.client._dispatch_update(self.clearance(number=407))
+        self.assertEqual(reply_guard.blocked(self.store, time.time()), '')
+        self.assertIn('@SpamBot', self.notices()[-1].text)
+        self.client.send_message.assert_not_awaited()
+
+    async def test_restriction_blocks_new_quotes_but_owner_still_receives_reservations(self):
+        await self.client._dispatch_update(self.update('s25 navy', group=True, number=28))
+        reply_guard.restrict(self.store, 77, time.time() - 10)
+        await self.client._dispatch_update(self.update('s25 navy', group=True, number=29, sender=89))
+        await self.client._dispatch_update(self.update('отложите', number=201, reply_to=900))
+        self.assertIn('Попросил отложить', self.notices()[-1].text)
+        self.client.send_message.assert_awaited_once()
+        self.store.set('active', False)
+        await self.client._dispatch_update(self.clearance(number=407))
+        self.assertFalse(self.store.get('active'))
+        self.assertEqual(reply_guard.blocked(self.store, time.time()), 'restricted')
+
+    async def test_unconfirmed_owner_notice_is_visible_and_reservation_is_not_duplicated(self):
+        await self.client._dispatch_update(self.update('s25 navy', group=True, number=28))
+        self.app.conversations.notify = AsyncMock(return_value=False)
+        await self.client._dispatch_update(self.update('отложите', number=201, reply_to=900))
+        await self.client._dispatch_update(self.update('отложите', number=201, reply_to=900))
+        self.assertIn('Проверь /holds', self.app.status())
+        self.assertTrue(self.store.get('active'))
+        self.app.conversations.notify.assert_awaited_once()
+        self.assertEqual(self.store.hold_request_count(), 1)
 
     def notices(self):
         return [call for call in self.transport.calls if call.__api_method__ == 'sendMessage']

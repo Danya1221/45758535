@@ -11,6 +11,7 @@ from .catalog import inspect_request, intent
 from .engine import Incoming
 from .pricing import price_products
 from .storage import Store
+from . import reply_guard
 
 
 REASONS = {
@@ -26,6 +27,9 @@ REASONS = {
     'not_group': 'сообщение не из группы',
     'unselected': 'группа не выбрана для ответов',
     'paused': 'на момент обработки ответы были на паузе',
+    'restricted': 'Telegram ограничил отправку с аккаунта ответов. Проверь @SpamBot',
+    'telegram_wait': 'действовал временный лимит Telegram. Срок ожидания виден в /status',
+    'network_wait': 'ожидание после сбоя связи. Повторных отправок нет',
     'account_unavailable': 'аккаунт Telegram не был готов к получению сообщений',
     'price_unavailable': 'прайс ожидает успешного обновления',
     'before_enable': 'сообщение отправлено до включения ответов',
@@ -118,6 +122,8 @@ def diagnose_message(store: Store, message: Incoming, *, account_ready: bool = T
         return MessageDiagnostic('account_unavailable')
     if not store.get('active', False):
         return MessageDiagnostic('paused')
+    if reason := reply_guard.blocked(store, now, message.timestamp):
+        return MessageDiagnostic(reason)
     if message.timestamp < store.get('monitor_enabled_at', 0):
         return MessageDiagnostic('before_enable')
     if not store.get('price_ready', True) and not store.quotable_products():
@@ -145,7 +151,7 @@ async def diagnose_chat(client, store: Store, chat_id: int, *, account_ready: bo
                 f'Причина: {type(exc).__name__}. Проверь соединение и доступ аккаунта к группе.')
     now = time.time() if now is None else now
     lines = [f'🔧 Группа: {chats[chat_id][:150]}',
-             'Сейчас ответы ' + ('включены.' if store.get('active', False) else 'на паузе.'),
+             'Ответы: ' + (reply_guard.describe(store, now) if store.get('active', False) else 'на паузе.'),
              'Прайс ' + ('готов.' if store.get('price_ready', True) else 'ожидает обновления.'),
              'Проверка только читает сообщения и ничего не отправляет в группу.']
     for raw in list(messages)[:5]:

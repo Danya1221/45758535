@@ -148,7 +148,6 @@ class ConversationReplies:
                     if holds:
                         self.store.finish_hold(account_id, message.sender_id, quote['quote_id'], holds,
                                                'uncertain', 'cancelled_during_notice')
-                    self.store.set('active', False)
                     raise
                 except Exception:
                     notified = False
@@ -158,7 +157,6 @@ class ConversationReplies:
                     if holds:
                         self.store.finish_hold(account_id, message.sender_id, quote['quote_id'], holds,
                                                'uncertain', 'owner_notification_failed')
-                    self.store.set('active', False)
                     return 'notice_failed'
                 self.store.finish_followup(account_id, message.sender_id, message.message_id,
                                            'sent', 'owner_notice')

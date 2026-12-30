@@ -175,16 +175,15 @@ class Store:
         # Custom owner-written introductions remain intact.
         if self.get('intro') == 'По актуальному прайсу:':
             self.set('intro', '')
-        # An interrupted send must not be retried automatically after a restart.
-        if self.db.execute("SELECT 1 FROM deliveries WHERE status='pending'").fetchone():
-            self.db.execute("UPDATE deliveries SET status='uncertain', detail='process_restart' WHERE status='pending'")
-            self.set('active', False)
-        if self.db.execute("SELECT 1 FROM followups WHERE status='pending'").fetchone():
-            self.db.execute("UPDATE followups SET status='uncertain', detail='process_restart' WHERE status='pending'")
-            self.set('active', False)
-        if self.db.execute("SELECT 1 FROM quote_holds WHERE status='pending'").fetchone():
-            self.db.execute("UPDATE quote_holds SET status='uncertain', detail='process_restart' WHERE status='pending'")
-            self.set('active', False)
+        # Quarantine only interrupted deliveries. A process restart must not
+        # disable unrelated requests or replay a buyer's reservation.
+        for table in ('deliveries', 'followups', 'quote_holds'):
+            self.db.execute(f"UPDATE {table} SET status='uncertain', detail='process_restart' WHERE status='pending'")
+
+    def uncertain_notices(self, account_id):
+        return self.db.execute("""SELECT count(*) FROM followups
+            WHERE account_id=? AND status='uncertain' AND kind IN ('hold','clarify')
+            AND created>?""", (account_id, time.time() - 86400)).fetchone()[0]
 
     def get(self, key: str, default=None):
         row = self.db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
@@ -463,7 +462,8 @@ class Store:
                 return False
             duplicate = self.db.execute(
                 "SELECT 1 FROM deliveries WHERE sender_id=? AND request_key=? AND created>? "
-                "AND status IN ('pending','sent','uncertain') LIMIT 1", (sender_id, key, now - dedup_seconds)
+                "AND (status IN ('pending','sent','uncertain') OR detail GLOB 'partial_*') LIMIT 1",
+                (sender_id, key, now - dedup_seconds)
             ).fetchone()
             if duplicate:
                 self.db.execute("COMMIT")
@@ -482,7 +482,8 @@ class Store:
 
     def sent_since(self, since: float) -> int:
         return self.db.execute('''SELECT
-            (SELECT COUNT(*) FROM deliveries WHERE status='sent' AND created>?) +
+            (SELECT COUNT(*) FROM deliveries WHERE
+                (status IN ('sent','uncertain') OR detail GLOB 'partial_*') AND created>?) +
             (SELECT COUNT(*) FROM followups WHERE status='sent' AND detail!='owner_notice' AND created>?)''', (since, since)).fetchone()[0]
 
     def recent(self) -> list[dict]:

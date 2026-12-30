@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -27,6 +27,7 @@ from telethon.errors import FloodWaitError, RPCError
 
 from .catalog import CatalogError, build_reply, inspect_request, parse_catalog, money
 from .engine import Engine, Incoming, SendFailure
+from . import reply_guard
 from .storage import Store
 from .prices import FOOTER, PriceFeedError, parse_price_feed
 from .price_sync import PriceSync, format_summary
@@ -46,7 +47,38 @@ from .account_roles import prepare_account_roles
 from .chat_cleanup import OwnerChatCleanup, OwnerIncomingMiddleware, OwnerOutgoingMiddleware
 
 log = logging.getLogger(__name__)
-RELEASE = '2026-11-15-duo-catalog'
+RELEASE = '2026-12-30-reply-recovery'
+WAIT_ERRORS = (FloodWaitError, errors.FloodPremiumWaitError, errors.SlowModeWaitError)
+TEMPORARY_ERRORS = (OSError, asyncio.TimeoutError, errors.ServerError, errors.TimedOutError)
+RECIPIENT_ERRORS = (errors.UserPrivacyRestrictedError, errors.UserIsBlockedError,
+                    errors.UserBlockedError, errors.YouBlockedUserError, errors.InputUserDeactivatedError,
+                    errors.PremiumAccountRequiredError, errors.UserNotMutualContactError,
+                    errors.UserDeletedError, errors.PeerIdInvalidError, errors.ChatWriteForbiddenError)
+
+
+def send_failure(exc, prefix='', *, lookup=False):
+    # Never include the raw exception, request, contact or message in the journal.
+    name = type(exc).__name__
+    if isinstance(exc, WAIT_ERRORS):
+        return SendFailure(f'{prefix}flood_wait_{exc.seconds}s', wait_seconds=exc.seconds)
+    if isinstance(exc, errors.PeerFloodError):
+        return SendFailure(prefix + name, restricted=True)
+    if isinstance(exc, TEMPORARY_ERRORS):
+        return SendFailure(prefix + ('recipient_lookup_' if lookup else '') + name,
+                           uncertain=not lookup, transient=True)
+    return SendFailure(prefix + name, pause=not isinstance(exc, RECIPIENT_ERRORS))
+
+
+async def respect_polling_limit(make_request, bot, method):
+    # aiogram handles reconnects, but its normal backoff may be shorter than
+    # retry_after. Only retry the read, never a message with unknown delivery.
+    if method.__api_method__ != 'getUpdates':
+        return await make_request(bot, method)
+    while True:
+        try:
+            return await make_request(bot, method)
+        except TelegramRetryAfter as exc:
+            await asyncio.sleep(max(1, exc.retry_after))
 
 
 @dataclass(frozen=True)
@@ -195,6 +227,8 @@ class Application:
         self.chat_page = 0
         self.chat_query = ''
         self.monitor_started_at = time.time()
+        self.first_delivery_logged = False
+        self.first_refresh_logged = False
         self.updates_checked = False
         self.chat_signature = None
         self.group_directory = GroupDirectory(store, client, self.account_available, self.update_chats_panel)
@@ -224,6 +258,8 @@ class Application:
             self.price_sync.peer = None
             self.store.set('price_ready', False)
         self.account_available.set()
+        log.warning('Reply account connected. Groups selected: %s. Catalog ready for quotes: %s',
+                    bool(self.store.chats()), bool(self.store.quotable_products()))
         self.account_changed.set()
         if not self.separate_accounts:
             self.price_schedule.mark_due()
@@ -236,6 +272,7 @@ class Application:
             self.price_sync.peer = None
             self.store.set('price_ready', False)
         self.price_account_available.set()
+        log.warning('Price account connected')
         self.price_account_changed.set()
         self.price_schedule.mark_due()
         self.refresh_requested.set()
@@ -322,7 +359,7 @@ class Application:
                 log.warning('Account connection: %s', type(exc).__name__)
                 lost = isinstance(exc, RPCError) and getattr(exc, 'code', None) == 401
                 self.account_unavailable(authorization_lost=lost)
-                if isinstance(exc, FloodWaitError):
+                if isinstance(exc, WAIT_ERRORS):
                     self.auth.retry_until = time.monotonic() + exc.seconds
                     retry_delay = max(retry_delay, exc.seconds)
             try:
@@ -353,7 +390,11 @@ class Application:
         if self.price_source_busy():
             return None
         try:
-            return await self.price_sync.refresh()
+            result = await self.price_sync.refresh()
+            if not self.first_refresh_logged:
+                log.warning('First price refresh successful: %s', bool(result))
+                self.first_refresh_logged = True
+            return result
         finally:
             self.price_schedule.completed()
             self.refresh_requested.set()
@@ -617,61 +658,49 @@ class Application:
             raise SendFailure('recipient_not_user', pause=False)
         if self.store.is_excluded(recipient_id):
             raise SendFailure('excluded', pause=False)
+        account_id = self.store.get('telegram_account_id', 0)
+        enabled_at = self.store.get('monitor_enabled_at', 0)
+        if reason := reply_guard.blocked(self.store, time.time()):
+            raise SendFailure(reason, pause=False)
         try:
             recipient = await asyncio.wait_for(self.client.get_input_entity(types.PeerUser(recipient_id)), 10)
-        except (FloodWaitError, errors.FloodPremiumWaitError) as exc:
-            raise SendFailure(f'flood_wait_{exc.seconds}s') from exc
         except ValueError as exc:
             raise SendFailure('recipient_unavailable', pause=False) from exc
-        except RPCError as exc:
-            raise SendFailure(type(exc).__name__) from exc
-        except (OSError, asyncio.TimeoutError) as exc:
-            raise SendFailure('recipient_lookup_' + type(exc).__name__, pause=False) from exc
+        except (RPCError, OSError, asyncio.TimeoutError) as exc:
+            raise send_failure(exc, lookup=True) from exc
         if not isinstance(recipient, types.InputPeerUser) or recipient.user_id != recipient_id:
             raise SendFailure('recipient_not_user', pause=False)
         parts = split_messages(text)
         sent_parts = 0
         sent_ids = []
-        account_id = self.store.get('telegram_account_id', 0)
-        enabled_at = self.store.get('monitor_enabled_at', 0)
-
-        def failure(reason, *, uncertain=False, pause=True):
-            prefix = f'partial_{sent_parts}_of_{len(parts)}_parts;' if sent_parts else ''
-            return SendFailure(prefix + reason, uncertain=uncertain, pause=pause)
-
+        prefix = ''
         try:
             for part in parts:
                 if sent_parts:
+                    prefix = f'partial_{sent_parts}_of_{len(parts)}_parts;'
                     await asyncio.sleep(max(1, self.config.reply_delay_seconds))
-                    if (not self.store.get('active', False)
-                            or account_id != self.store.get('telegram_account_id', 0)
-                            or enabled_at != self.store.get('monitor_enabled_at', 0)):
-                        raise failure('cancelled_between_parts', pause=False)
                 if self.store.is_excluded(recipient_id):
-                    raise failure('excluded', pause=False)
+                    raise SendFailure(prefix + 'excluded', pause=False)
+                if (not self.store.get('active', False) or not self.account_available.is_set()
+                        or account_id != self.store.get('telegram_account_id', 0)
+                        or enabled_at != self.store.get('monitor_enabled_at', 0)
+                        or reply_guard.blocked(self.store, time.time())):
+                    raise SendFailure(prefix + 'cancelled_before_send', pause=False)
                 sent = await asyncio.wait_for(self.client.send_message(recipient, part, parse_mode=None,
                                                                        link_preview=False), timeout=30)
                 sent_parts += 1
                 sent_id = getattr(sent, 'id', None)
                 if type(sent_id) is int:
                     sent_ids.append(sent_id)
-        except (FloodWaitError, errors.FloodPremiumWaitError) as exc:
-            raise failure(f'flood_wait_{exc.seconds}s') from exc
-        except (errors.UserPrivacyRestrictedError, errors.UserIsBlockedError,
-                errors.UserBlockedError, errors.YouBlockedUserError,
-                errors.InputUserDeactivatedError, errors.PremiumAccountRequiredError) as exc:
-            raise failure(type(exc).__name__, pause=False) from exc
-        except RPCError as exc:
-            raise failure(type(exc).__name__) from exc
-        except (OSError, asyncio.TimeoutError) as exc:
-            raise failure(type(exc).__name__, uncertain=True) from exc
+        except (RPCError, OSError, asyncio.TimeoutError) as exc:
+            raise send_failure(exc, prefix) from exc
         return sent_ids
 
     async def notify(self, text: str, *, parse_mode=None):
         try:
             await self.bot.send_message(self.config.owner_id, text if parse_mode else text[:4000], parse_mode=parse_mode)
             return True
-        except TelegramAPIError as exc:
+        except (TelegramAPIError, OSError, asyncio.TimeoutError) as exc:
             log.warning('Owner notification failed: %s', type(exc).__name__)
             return False
 
@@ -682,7 +711,12 @@ class Application:
             return
         try:
             sender = await asyncio.wait_for(event.get_sender(), 10)
-            if not isinstance(sender, types.User) or sender.bot or sender.id == self.store.get('telegram_account_id'):
+            if not isinstance(sender, types.User) or sender.id == self.store.get('telegram_account_id'):
+                return
+            if sender.bot:
+                if reply_guard.observe_clearance(self.store, event, sender, time.time()):
+                    await self.notify('✅ @SpamBot подтвердил отсутствие ограничений. Ответы: '
+                                      + reply_guard.describe(self.store, time.time()))
                 return
             incoming = Incoming(event.chat_id, event.id, sender.id, event.raw_text or '', event.date.timestamp(),
                                 is_group=False, forwarded=bool(event.message.fwd_from))
@@ -692,7 +726,9 @@ class Application:
                 return
             result = await self.conversations.process(incoming, sender, event.message.reply_to_msg_id,
                                                        quoted_text=getattr(reply_header, 'quote_text', None))
-            if result in {'failed', 'uncertain', 'notice_failed'}:
+            if result == 'notice_failed':
+                log.warning('Owner reservation notification unconfirmed. Recorded in /holds')
+            elif result in {'failed', 'uncertain'}:
                 await self.notify(f'Не удалось завершить ответ в личке: {user_tag(sender)}.\n'
                                   f'Результат: {result}. Ответы '
                                   + ('на паузе.' if not self.store.get('active', False) else 'другим пользователям продолжаются.'),
@@ -724,6 +760,9 @@ class Application:
             if not self.store.get('active', False):
                 record('paused')
                 return
+            if reason := reply_guard.blocked(self.store, time.time(), event.date.timestamp()):
+                record(reason)
+                return
             if event.date.timestamp() < self.store.get('monitor_enabled_at', 0):
                 record('before_enable')
                 return
@@ -744,6 +783,11 @@ class Application:
                 return
             try:
                 sender = await asyncio.wait_for(event.get_sender(), 10)
+            except WAIT_ERRORS as exc:
+                reply_guard.defer(self.store, self.store.get('telegram_account_id', 0),
+                                  time.time(), exc.seconds, 'telegram_wait')
+                record('telegram_wait')
+                return
             except (RPCError, OSError, asyncio.TimeoutError) as exc:
                 # A sender lookup failure must not silently disable all groups.
                 record('sender_unavailable', type(exc).__name__)
@@ -760,6 +804,9 @@ class Application:
                           else 'empty' if not message.text.strip() else 'ignored')
             record(result)
             if result == 'sent':
+                if not self.first_delivery_logged:
+                    log.warning('First new quote delivery confirmed')
+                    self.first_delivery_logged = True
                 title = self.store.chats().get(event.chat_id, str(event.chat_id))
                 await self.notify(f'✅ Цена отправлена автору в личку\nПолучатель: {user_tag(sender)}\n'
                                   f'Запрос из группы: {html.escape(title[:180])}\nСообщение: {event.id}', parse_mode='HTML')
@@ -767,17 +814,16 @@ class Application:
                 delivery = self.store.delivery(chat_id, message_id)
                 detail = delivery['detail'] if delivery else result
                 record(result, detail)
-                if not self.store.get('active', False):
-                    if detail.split(';')[-1] == 'PeerFloodError':
-                        await self.notify(f'⏸ Telegram ограничил отправку сообщений. Покупатель: {user_tag(sender)}.\n'
-                                          'Ответы на паузе, повторной отправки не будет. Проверь ограничение в @SpamBot '
-                                          'с аккаунта, который отправляет ответы. После снятия ограничения можно включить /run.',
-                                          parse_mode='HTML')
-                    else:
-                        await self.notify(f'⏸ Ответы приостановлены. Покупатель: {user_tag(sender)}.\n'
-                                          f'Результат: {result}; {html.escape(detail)}.\n'
-                                          'Проверь /tail. Для возобновления: /run. Повторной отправки этого сообщения не будет.',
-                                          parse_mode='HTML')
+                active = self.store.get('active', False)
+                blocked = reply_guard.blocked(self.store, time.time())
+                if blocked or not active:
+                    status = (reply_guard.describe(self.store, time.time()) if active else
+                              'Ответы на паузе. Проверь /tail. Для возобновления используй /run.')
+                    log.warning('Quote delivery stopped: %s (%s)', blocked or 'paused', result)
+                    await self.notify(f'⏸ {status}\nПокупатель: {user_tag(sender)}. '
+                                      f'Результат: {result}, {html.escape(detail)}.\n'
+                                      'Повторной отправки этого сообщения не будет. Подробности в /tail.',
+                                      parse_mode='HTML')
                 else:
                     await self.notify(f'Не удалось отправить цену в личку: {user_tag(sender)}.\n'
                                       f'Причина: {html.escape(detail)}.\n'
@@ -831,6 +877,8 @@ class Application:
 
     def status(self) -> str:
         products = self.store.products()
+        missed = self.store.uncertain_notices(self.store.get('telegram_account_id'))
+        notice_line = f'За сутки не подтверждено уведомлений об отложках: {missed}. Проверь /holds.\n' if missed else ''
         price_error = self.store.get('price_last_error', '')
         price_error_line = f'Последняя ошибка прайса: {price_error[:300]}\n' if price_error else ''
         supernova_time = self.store.get('supernova_updated_at', 0)
@@ -846,10 +894,10 @@ class Application:
                 f"{'Аккаунт ответов' if self.separate_accounts else 'Аккаунт'}: {self.store.get('telegram_account_name') or 'подключён' if self.auth.ready else 'не подключён — /login'}\n"
                 f"Соединение: {'есть' if self.account_available.is_set() and self.client.is_connected() else 'нет'}\n"
                 + price_account +
-                f"Ответы: {'включены' if self.store.get('active', False) else 'пауза'}\n"
+                f"Ответы: {reply_guard.describe(self.store, time.time()) if self.store.get('active', False) else 'пауза'}\n"
                 f'Позиций: {len(products)}, подходят для предложения: {sum(p.eligible for p in products)}\n'
                 f"Прайс: {'готов к использованию' if self.store.get('price_ready', True) else 'требует успешного обновления'}\n"
-                f'{price_error_line}'
+                f'{price_error_line}{notice_line}'
                 f"Источник: {self.config.price_bot or 'ручная загрузка'}\n"
                 f"Свои товары в ответах: {'вкл.' if self.store.source_enabled('own') else 'выкл.'}\n"
                 f"Прайсы в ответах: {'вкл.' if self.store.source_enabled('price') else 'выкл.'}\n"
@@ -865,8 +913,13 @@ class Application:
                 'Остаток не уменьшается при предложении товара.\n\n' +
                 format_policy(self.store.markup_policy()))
 
-    async def activate(self, message: Message):
+    async def activate(self, message: Message, *, checked=False):
         if not await self.require_account(message):
+            return
+        account_id = self.store.get('telegram_account_id', 0)
+        guard = reply_guard.state(self.store)
+        if 'restricted_at' in guard and not checked:
+            await message.answer(reply_guard.describe(self.store, time.time()))
             return
         if not self.store.source_enabled('own') and not self.store.source_enabled('price'):
             await message.answer('Все источники ответов выключены. Включи нужный: /sources.')
@@ -888,10 +941,18 @@ class Application:
                     await message.answer('Не удалось включить получение сообщений Telegram. '
                                          f'Причина: {type(exc).__name__}. Повтори /run позже.')
                     return
+            if account_id != self.store.get('telegram_account_id', 0) or guard != reply_guard.state(self.store):
+                await message.answer('Состояние аккаунта изменилось. Проверь /status.')
+                return
+            if checked and 'restricted_at' in guard:
+                reply_guard.clear_restriction(self.store, account_id, time.time())
             if not self.store.get('active', False):
                 # Telegram message dates have whole-second precision.
                 self.store.set('monitor_enabled_at', int(time.time()))
             self.store.set('active', True)
+            if reply_guard.blocked(self.store, time.time()):
+                await message.answer(reply_guard.describe(self.store, time.time()))
+                return
             await message.answer('▶️ Ответы включены. Обрабатываю новые запросы в выбранных группах. '
                                  'Цены отправляются в личку автору запроса. Проверка: /why. Остановить: /pause')
 
@@ -1357,7 +1418,7 @@ class Application:
 
         @dp.message(Command('run'))
         async def run(message: Message):
-            await self.activate(message)
+            await self.activate(message, checked=(message.text or '').split()[1:] == ['checked'])
 
         @dp.message(Command('pause'))
         async def pause(message: Message):
@@ -1736,7 +1797,8 @@ async def run(config: Config):
         price_client = TelegramClient(str(price_dir / 'account'), config.api_id, config.api_hash,
                                       catch_up=False, flood_sleep_threshold=0, request_retries=0)
         client = TelegramClient(str(reply_dir / 'account'), config.api_id, config.api_hash,
-                                catch_up=False, flood_sleep_threshold=0, request_retries=0)
+                                catch_up=False, flood_sleep_threshold=0, request_retries=0,
+                                raise_last_call_error=True)
         for path in (price_dir / 'account.session', reply_dir / 'account.session'):
             if path.exists():
                 path.chmod(0o600)
@@ -1746,6 +1808,7 @@ async def run(config: Config):
         cleaner.initialize()
         app.dp.message.outer_middleware(OwnerIncomingMiddleware(cleaner))
         bot.session.middleware(OwnerOutgoingMiddleware(cleaner))
+        bot.session.middleware(respect_polling_limit)
 
         async def send_daily_menu():
             await bot.send_message(config.owner_id, WELCOME_TEXT, reply_markup=menu())
@@ -1770,8 +1833,11 @@ async def run(config: Config):
             ('status', 'Статус'), ('stock', 'Скачать текущий список'), ('tail', 'Последние отправки'),
             ('exclude', 'Исключения'), ('holds', 'Отложки')]])
         store.prune()
-        await app.notify('Бот запущен. Проверяю входы для прайса и ответов. Статус: /status.\n'
-                         'Ответы с нового аккаунта: /loginqr. Прайс со старого аккаунта сохраняется; при необходимости: /priceloginqr.')
+        log.warning('Reply service %s started. Mode: %s', RELEASE,
+                    (reply_guard.blocked(store, time.time()) or 'enabled') if store.get('active', False) else 'paused')
+        mode = (reply_guard.describe(store, time.time()) if store.get('active', False) else
+                'пауза. Если Telegram ограничивал отправку, сначала проверь @SpamBot. После снятия ограничения включи /run.')
+        await app.notify(f'Бот запущен. Проверяю подключение аккаунтов. Статус в /status.\nОтветы: {mode}')
         tasks = [asyncio.create_task(app.dp.start_polling(bot, close_bot_session=False)),
                  asyncio.create_task(app.account_loop()), asyncio.create_task(app.price_account_loop()),
                  asyncio.create_task(cleaner.run(bot, send_daily_menu))]

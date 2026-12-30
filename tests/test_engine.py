@@ -178,7 +178,7 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_default_send_failure_still_pauses_all_replies(self):
         async def send(*args):
-            raise SendFailure('flood_wait_30s')
+            raise SendFailure('unexpected_rpc_error')
 
         self.engine.send = send
         self.assertEqual(await self.engine.process(self.incoming()), 'failed')
@@ -207,8 +207,10 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.store.close()
         self.store = Store(self.path)
         self.engine.store = self.store
-        self.assertFalse(self.store.get('active'))
+        self.assertTrue(self.store.get('active'))
         self.assertIn('uncertain', [r['status'] for r in self.store.recent()])
+        self.assertEqual(await self.engine.process(self.incoming(message_id=9)), 'duplicate')
+        self.assertEqual(await self.engine.process(self.incoming(message_id=10, sender_id=56)), 'sent')
 
     async def test_inventory_change_during_matching_cancels_send(self):
         def find(*args):

@@ -13,7 +13,10 @@ from aiogram.types import CallbackQuery, Chat, Message, Update, User
 from telethon import TelegramClient, errors, events, types
 from telethon.sessions import MemorySession
 
-from catalog_bot.app import Application, Config
+from catalog_bot.app import Application, Config, respect_polling_limit
+from catalog_bot import reply_guard
+from aiogram.exceptions import TelegramRetryAfter
+from aiogram.methods import GetUpdates, SendMessage
 from catalog_bot.catalog import Product, build_reply, parse_catalog
 from catalog_bot.storage import Store
 from tests import test_app as helpers
@@ -205,8 +208,15 @@ class MonitorFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_private_flood_wait_pauses_without_any_group_fallback(self):
         self.client.send_message.side_effect = errors.FloodWaitError(None, capture=25)
         await self.client._dispatch_update(self.update())
-        self.assertFalse(self.store.get('active'))
+        self.assertTrue(self.store.get('active'))
+        until = reply_guard.state(self.store)['until']
+        self.assertGreaterEqual(until, time.time() + 24)
+        self.assertIn('МСК', self.app.status())
         self.assertEqual(self.store.delivery(-123, 28)['detail'], 'flood_wait_25s')
+        await self.feed('/run')
+        self.assertIn('Лимит Telegram', self.texts()[-1])
+        await self.client._dispatch_update(self.update(number=29))
+        self.assertEqual(self.store.message_check(-123, 29)['result'], 'telegram_wait')
         self.assertEqual(self.client.send_message.await_count, 1)
         self.assertIsInstance(self.client.send_message.await_args.args[0], types.InputPeerUser)
 
@@ -214,13 +224,95 @@ class MonitorFlowTests(unittest.IsolatedAsyncioTestCase):
         self.client.send_message.side_effect = errors.PeerFloodError(None)
         event = self.update()
         await self.client._dispatch_update(event)
-        self.assertFalse(self.store.get('active'))
+        self.assertTrue(self.store.get('active'))
+        self.assertEqual(reply_guard.blocked(self.store, time.time() + 86400), 'restricted')
         self.assertEqual(self.store.delivery(-123, 28)['detail'], 'PeerFloodError')
         self.assertEqual(self.client.send_message.await_count, 1)
         notices = [call.text for call in self.transport.calls if call.__api_method__ == 'sendMessage']
         self.assertTrue(any('@SpamBot' in text and 'После снятия ограничения' in text for text in notices))
         await self.client._dispatch_update(event)
         self.assertEqual(self.client.send_message.await_count, 1)
+
+    async def test_wait_survives_restart_then_allows_only_new_requests(self):
+        self.client.get_input_entity.side_effect = errors.FloodPremiumWaitError(None, capture=29)
+        await self.client._dispatch_update(self.update(number=10))
+        until = reply_guard.state(self.store)['until']
+        self.store.close()
+        self.store = Store(Path(self.temp.name) / 'catalog.sqlite3')
+        self.client.remove_event_handler(self.app.monitor)
+        self.app = Application(self.app.config, self.store, self.client, self.bot)
+        self.app.auth.ready = True
+        self.app.account_available.set()
+        self.client.add_event_handler(self.app.monitor, events.NewMessage())
+        self.client.get_input_entity.side_effect = self.client.private_recipient
+        self.assertEqual(reply_guard.state(self.store)['until'], until)
+        await self.client._dispatch_update(self.update(number=11))
+        self.client.send_message.assert_not_awaited()
+        self.app.engine.clock = lambda: until
+        with patch('catalog_bot.app.time.time', return_value=until):
+            await self.client._dispatch_update(self.update(number=12, age=1))
+            self.client.send_message.assert_not_awaited()
+            await self.client._dispatch_update(self.update(number=13))
+            self.client.send_message.assert_awaited_once()
+            self.assertEqual(self.store.delivery(-123, 13)['status'], 'sent')
+
+    async def test_pause_wins_over_expiry_and_shorter_wait_cannot_shortcut_limit(self):
+        now = int(time.time())
+        reply_guard.defer(self.store, 77, now, 45, 'telegram_wait')
+        reply_guard.defer(self.store, 77, now, 3, 'network_wait')
+        self.assertEqual(reply_guard.blocked(self.store, now + 42), 'telegram_wait')
+        await self.feed('/pause')
+        with patch('catalog_bot.app.time.time', return_value=now + 46):
+            await self.client._dispatch_update(self.update(number=32))
+        self.client.send_message.assert_not_awaited()
+        self.assertFalse(self.store.get('active'))
+
+    async def test_server_error_recovers_without_retrying_uncertain_delivery(self):
+        self.client.send_message.side_effect = errors.RpcCallFailError(None)
+        await self.client._dispatch_update(self.update(number=33))
+        self.assertEqual(self.store.delivery(-123, 33)['status'], 'uncertain')
+        self.assertIn('сбой связи', self.app.status())
+        self.client.send_message.side_effect = None
+        until = reply_guard.state(self.store)['until']
+        self.app.engine.clock = lambda: until
+        with patch('catalog_bot.app.time.time', return_value=until):
+            await self.client._dispatch_update(self.update(number=33))
+            await self.client._dispatch_update(self.update(number=34))
+            self.assertEqual(self.client.send_message.await_count, 1)
+            await self.client._dispatch_update(self.update(number=35, from_peer=types.PeerUser(99)))
+        self.assertEqual(self.client.send_message.await_count, 2)
+        self.assertEqual(self.store.delivery(-123, 35)['status'], 'sent')
+
+    async def test_restriction_not_cleared_by_run_timer_or_other_user(self):
+        reply_guard.restrict(self.store, 77, time.time() - 86400)
+        await self.feed('/run')
+        self.assertIn('@SpamBot', self.texts()[-1])
+        await self.feed('/run checked', user_id=66)
+        await self.client._dispatch_update(self.update(number=40))
+        self.client.send_message.assert_not_awaited()
+        self.assertEqual(self.store.message_check(-123, 40)['result'], 'restricted')
+        await self.feed('/run checked')
+        self.assertEqual(reply_guard.blocked(self.store, time.time()), '')
+
+    async def test_pause_during_recipient_lookup_cancels_first_part(self):
+        async def pause_lookup(peer):
+            self.store.set('active', False)
+            return await self.client.private_recipient(peer)
+        self.client.get_input_entity.side_effect = pause_lookup
+        await self.client._dispatch_update(self.update(number=33))
+        self.client.send_message.assert_not_awaited()
+        self.assertFalse(self.store.get('active'))
+
+    async def test_control_polling_honors_retry_after_without_retrying_a_send(self):
+        method = GetUpdates()
+        limit = TelegramRetryAfter(method=method, message='rate limited', retry_after=5)
+        request = AsyncMock(side_effect=[limit, [], limit])
+        with patch('catalog_bot.app.asyncio.sleep', new_callable=AsyncMock) as sleep:
+            self.assertEqual(await respect_polling_limit(request, self.bot, method), [])
+            sleep.assert_awaited_once_with(5)
+            with self.assertRaises(TelegramRetryAfter):
+                await respect_polling_limit(request, self.bot, SendMessage(chat_id=55, text='test'))
+        self.assertEqual(request.await_count, 3)
 
     def many_offers(self):
         products = [Product('Galaxy S25 Ultra 12/512 Black SM-S938B/DS', Decimal(69800 + index), None,
@@ -254,9 +346,10 @@ class MonitorFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(delivery['detail'].startswith('partial_1_of_'))
         self.assertIn('OSError', delivery['detail'])
         self.assertNotIn('private network detail', delivery['detail'])
-        self.assertFalse(self.store.get('active'))
+        self.assertTrue(self.store.get('active'))
+        self.assertEqual(reply_guard.blocked(self.store, time.time()), 'network_wait')
+        self.assertEqual(self.store.sent_since(0), 1)
         self.assertEqual(self.client.send_message.await_count, 2)
-        self.store.set('active', True)
         await self.client._dispatch_update(self.update('S25 Ultra', number=41))
         self.assertEqual(self.client.send_message.await_count, 2)
 
