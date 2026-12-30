@@ -47,7 +47,7 @@ from .account_roles import prepare_account_roles
 from .chat_cleanup import OwnerChatCleanup, OwnerIncomingMiddleware, OwnerOutgoingMiddleware
 
 log = logging.getLogger(__name__)
-RELEASE = '2026-12-30-reply-recovery.1'
+RELEASE = '2026-12-30-reply-recovery.2'
 WAIT_ERRORS = (FloodWaitError, errors.FloodPremiumWaitError, errors.SlowModeWaitError)
 TEMPORARY_ERRORS = (OSError, asyncio.TimeoutError, errors.ServerError, errors.TimedOutError)
 RECIPIENT_ERRORS = (errors.UserPrivacyRestrictedError, errors.UserIsBlockedError,
@@ -252,8 +252,8 @@ class Application:
         if self.group_directory.account_id != int(user.id):
             self.chat_query, self.chat_page = '', 0
         self.group_directory.bind(int(user.id))
-        recovered = reply_guard.recover_legacy_pause(
-            self.store, int(user.id), os.getenv('REPLY_RECOVERY_ONCE', ''), time.time())
+        recovery = os.getenv('REPLY_RECOVERY_ONCE', '')
+        recovered = reply_guard.recover_legacy_pause(self.store, int(user.id), recovery, time.time())
         self.store.set('telegram_account_id', int(user.id))
         self.store.set('telegram_account_name', getattr(user, 'username', None) or getattr(user, 'first_name', None) or str(user.id))
         if self.price_sync and not self.separate_accounts:
@@ -265,11 +265,39 @@ class Application:
         self.account_changed.set()
         if recovered:
             log.warning('Legacy reply recovery: %s', recovered)
-            if recovered != 'skipped':
+            if recovered == 'restricted' and recovery.startswith('status:'):
+                await self.request_status_once(int(user.id))
+            elif recovered != 'skipped':
                 await self.notify('Аккаунт ответов подключён. Ответы: ' + reply_guard.describe(self.store, time.time()))
         if not self.separate_accounts:
             self.price_schedule.mark_due()
             self.refresh_requested.set()
+
+    async def request_status_once(self, account_id):
+        """One explicitly requested status check, with no retries, buttons or appeals."""
+        data = reply_guard.state(self.store, account_id)
+        now = time.time()
+        if 'restricted_at' not in data or now < data.get('until', 0):
+            return
+        try:
+            # Telegram dates have second precision. The incoming confirmation
+            # must be strictly newer than the block recorded on disk.
+            await asyncio.sleep(max(0, data['restricted_at'] + 2 - now))
+            peer = await asyncio.wait_for(self.client.get_entity('@SpamBot'), 10)
+            if not isinstance(peer, types.User) or not reply_guard.official_status_bot(peer):
+                log.warning('Account status check skipped: identity unverified')
+                return
+            if (not self.store.get('active', False) or not self.account_available.is_set()
+                    or self.store.get('telegram_account_id') != account_id
+                    or reply_guard.state(self.store, account_id) != data):
+                return
+            await asyncio.wait_for(self.client.send_message(peer, '/start', parse_mode=None, link_preview=False), 15)
+            log.warning('Single official account status request sent')
+        except WAIT_ERRORS as exc:
+            reply_guard.defer(self.store, account_id, time.time(), exc.seconds, 'telegram_wait')
+            log.warning('Account status request deferred by Telegram, no automatic retry')
+        except (RPCError, OSError, asyncio.TimeoutError, ValueError, TypeError) as exc:
+            log.warning('Account status unknown: %s. No automatic retry', type(exc).__name__)
 
     async def price_account_ready(self, user):
         self.store.set('price_account_id', int(user.id))
@@ -724,6 +752,17 @@ class Application:
                     log.warning('Official account status received. Restriction cleared')
                     await self.notify('✅ @SpamBot подтвердил отсутствие ограничений. Ответы: '
                                       + reply_guard.describe(self.store, time.time()))
+                elif (reply_guard.official_status_bot(sender)
+                      and reply_guard.blocked(self.store, time.time()) == 'restricted'):
+                    body = ' '.join((event.raw_text or '').casefold().split())
+                    negative = any(term in body for term in (
+                        'your account is now limited', 'your account is currently limited',
+                        'your account will remain limited', 'your account has been limited',
+                        'ваш аккаунт ограничен', 'на ваш аккаунт наложены ограничения',
+                        'ограничения будут автоматически сняты', 'модераторы подтвердили',
+                    ))
+                    log.warning('Official account status: %s. Sending remains suspended',
+                                'restriction reported' if negative else 'clearance not confirmed')
                 return
             incoming = Incoming(event.chat_id, event.id, sender.id, event.raw_text or '', event.date.timestamp(),
                                 is_group=False, forwarded=bool(event.message.fwd_from))

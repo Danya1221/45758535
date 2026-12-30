@@ -46,8 +46,8 @@ def blocked(store, now, message_time=None):
 def describe(store, now):
     data = state(store)
     if 'restricted_at' in data:
-        return ('Telegram ограничил отправку. Открой @SpamBot с аккаунта ответов и проверь статус. '
-                'После снятия ограничения свежий ответ об отсутствии ограничений снимет блокировку отправки. '
+        return ('Отправка приостановлена до подтверждения от @SpamBot на аккаунте ответов. '
+                'После снятия ограничения запроси там статус. Если ограничений нет, бот возобновит ответы. '
                 'Если текст не распознан, после проверки используй /run checked.')
     if now < data.get('until', 0):
         stamp = datetime.fromtimestamp(data['until'], ZoneInfo('Europe/Moscow')).strftime('%d.%m %H:%M:%S МСК')
@@ -70,9 +70,20 @@ _CLEAR = {
     'good news, no limits are currently applied to your account.',
     "good news, no limits are currently applied to your account. you're free as a bird!",
     'ваш аккаунт свободен от каких-либо ограничений.',
+    'ваш аккаунт свободен от каких-либо ограничений!',
+    'ваш аккаунт свободен от каких-либо ограничений',
+    'ваш аккаунт свободен от каких-либо ограничений. вы свободны как птица!',
+    'добрые новости, ваш аккаунт свободен от каких-либо ограничений. вы свободны, как птица!',
+    'хорошие новости, ваш аккаунт свободен от каких-либо ограничений. вы свободны, как птица!',
+    'хорошие новости! на ваш аккаунт сейчас не наложено никаких ограничений.',
+    'хорошие новости! на ваш аккаунт сейчас не наложено никаких ограничений. вы свободны как птица!',
     'хорошие новости, на ваш аккаунт сейчас не наложено никаких ограничений!',
     'хорошие новости, на ваш аккаунт сейчас не наложено никаких ограничений! вы свободны как птица!',
 }
+
+
+def official_status_bot(sender):
+    return bool(sender.bot and sender.verified and (sender.username or '').lower() == 'spambot')
 
 
 def observe_clearance(store, event, sender, now):
@@ -81,10 +92,9 @@ def observe_clearance(store, event, sender, now):
     if not account_id or not store.get('active', False):
         return False
     since = state(store, account_id).get('restricted_at')
-    if since is None or not event.is_private or event.out or not sender.bot or not sender.verified:
+    if since is None or not event.is_private or event.out or not official_status_bot(sender):
         return False
     if (sender.id != event.sender_id or sender.id != event.chat_id
-            or (sender.username or '').lower() != 'spambot'
             or event.message.fwd_from or event.message.via_bot_id or event.message.edit_date):
         return False
     stamp = event.date.timestamp()
@@ -104,7 +114,7 @@ def recover_legacy_pause(store, account_id, request, now):
     restart. The request expires even if it is left in the host environment.
     """
     mode, _, issued = request.partition(':')
-    if mode not in {'wait', 'confirmed'} or not issued.isascii() or not issued.isdigit() or len(issued) > 12:
+    if mode not in {'wait', 'status'} or not issued.isascii() or not issued.isdigit() or len(issued) > 12:
         return ''
     stamp = int(issued)
     if not 0 <= now - stamp <= 600 or stamp <= store.get('legacy_recovery_consumed', 0):
@@ -126,8 +136,7 @@ def recover_legacy_pause(store, account_id, request, now):
         if (detail == f'flood_wait_{seconds}s' and seconds.isdigit() and len(seconds) <= 9
                 and now - last['created'] < int(seconds) + 60):
             defer(store, account_id, now, int(seconds), 'telegram_wait')
-    if mode == 'wait':
-        restrict(store, account_id, now)
+    restrict(store, account_id, now)
     store.set('monitor_enabled_at', math.ceil(now))
     store.set('active', True)
     return blocked(store, now) or 'enabled'

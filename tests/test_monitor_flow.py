@@ -325,24 +325,24 @@ class MonitorFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(reply_guard.recover_legacy_pause(self.store, 77, request, time.time()))
         self.assertFalse(self.store.get('active'))
 
-    async def test_confirmed_legacy_recovery_checks_account_and_rejects_stale_requests(self):
+    async def test_status_recovery_checks_account_and_rejects_stale_requests(self):
         self.store.set('active', False)
         stamp = int(time.time())
         recover = reply_guard.recover_legacy_pause
-        self.assertFalse(recover(self.store, 77, f'confirmed:{stamp - 601}', stamp))
-        self.assertEqual(recover(self.store, 78, f'confirmed:{stamp - 90}', stamp), 'skipped')
+        self.assertFalse(recover(self.store, 77, f'status:{stamp - 601}', stamp))
+        self.assertEqual(recover(self.store, 78, f'status:{stamp - 90}', stamp), 'skipped')
         self.assertFalse(self.store.get('active'))
-        self.assertEqual(recover(self.store, 77, f'confirmed:{stamp - 30}', stamp), 'enabled')
+        self.assertEqual(recover(self.store, 77, f'status:{stamp - 30}', stamp), 'restricted')
         await self.client._dispatch_update(self.update(number=52))
-        self.client.send_message.assert_awaited_once()
+        self.client.send_message.assert_not_awaited()
         await self.feed('/pause')
-        self.assertEqual(recover(self.store, 77, f'confirmed:{stamp - 1}', stamp), 'skipped')
+        self.assertEqual(recover(self.store, 77, f'status:{stamp - 1}', stamp), 'skipped')
         self.assertFalse(self.store.get('active'))
 
     async def test_legacy_recovery_cannot_clear_a_current_restriction(self):
         self.store.set('active', False)
         reply_guard.restrict(self.store, 77, 1000)
-        self.assertEqual(reply_guard.recover_legacy_pause(self.store, 77, 'confirmed:1001', 1050), 'skipped')
+        self.assertEqual(reply_guard.recover_legacy_pause(self.store, 77, 'status:1001', 1050), 'skipped')
         self.assertEqual(reply_guard.blocked(self.store, 1050), 'restricted')
         self.assertFalse(self.store.get('active'))
 
@@ -350,9 +350,35 @@ class MonitorFlowTests(unittest.IsolatedAsyncioTestCase):
         self.store.set('active', False)
         self.store.reserve(-123, 44, 88, 's25', 120, now=1000)
         self.store.finish(-123, 44, 'failed', 'flood_wait_3600s')
-        self.assertEqual(reply_guard.recover_legacy_pause(self.store, 77, 'confirmed:1001', 1050), 'telegram_wait')
+        self.assertEqual(reply_guard.recover_legacy_pause(self.store, 77, 'status:1001', 1050), 'restricted')
+        reply_guard.clear_restriction(self.store, 77, 1051)
         self.assertEqual(reply_guard.blocked(self.store, 4649), 'telegram_wait')
         self.assertFalse(reply_guard.blocked(self.store, 4650))
+
+    async def test_requested_check_is_once_only_and_never_activates_without_confirmation(self):
+        self.store.set('active', False)
+        now = int(time.time())
+        user = types.User(id=77)
+        peer = types.User(id=100, username='SpamBot', bot=True, verified=True)
+        self.client.get_entity = AsyncMock(return_value=peer)
+        with patch.dict('os.environ', {'REPLY_RECOVERY_ONCE': f'status:{now-5}'}), \
+                patch('catalog_bot.app.asyncio.sleep', new_callable=AsyncMock):
+            await self.app.account_ready(user)
+            await self.app.account_ready(user)
+        self.client.get_entity.assert_awaited_once_with('@SpamBot')
+        self.client.send_message.assert_awaited_once_with(peer, '/start', parse_mode=None, link_preview=False)
+        self.assertEqual(reply_guard.blocked(self.store, now + 50000), 'restricted')
+
+    async def test_no_status_request_to_unverified_identity_or_during_wait(self):
+        now = time.time()
+        reply_guard.restrict(self.store, 77, now - 20)
+        self.client.get_entity = AsyncMock(return_value=types.User(id=100, username='SpamBot', bot=True))
+        await self.app.request_status_once(77)
+        self.client.get_entity.return_value.verified = True
+        reply_guard.defer(self.store, 77, now, 45, 'telegram_wait')
+        await self.app.request_status_once(77)
+        self.client.get_entity.assert_awaited_once()
+        self.client.send_message.assert_not_awaited()
 
     def many_offers(self):
         products = [Product('Galaxy S25 Ultra 12/512 Black SM-S938B/DS', Decimal(69800 + index), None,
