@@ -95,3 +95,39 @@ def observe_clearance(store, event, sender, now):
         return False
     clear_restriction(store, account_id, now)
     return True
+
+
+def recover_legacy_pause(store, account_id, request, now):
+    """One-use operator request for the old, undifferentiated active=False flag.
+
+    Never override a current guard, a newer action, or a pause on a subsequent
+    restart. The request expires even if it is left in the host environment.
+    """
+    mode, _, issued = request.partition(':')
+    if mode not in {'wait', 'confirmed'} or not issued.isascii() or not issued.isdigit() or len(issued) > 12:
+        return ''
+    stamp = int(issued)
+    if not 0 <= now - stamp <= 600 or stamp <= store.get('legacy_recovery_consumed', 0):
+        return ''
+    store.set('legacy_recovery_consumed', stamp)
+    if (not account_id or account_id != store.get('telegram_account_id') or not store.chats()
+            or store.get('active', False) or state(store) or store.get('owner_pause_at', 0) >= stamp
+            or store.get('monitor_enabled_at', 0) >= stamp):
+        return 'skipped'
+    latest = store.recent()
+    if latest:
+        last = latest[0]
+        if last['created'] >= stamp:
+            return 'skipped'
+        detail = last['detail'].split(';')[-1]
+        # An older build kept the wait length but no precise failure time.
+        # If still recent, wait the full interval again rather than cutting it short.
+        seconds = detail.removeprefix('flood_wait_').removesuffix('s')
+        if (detail == f'flood_wait_{seconds}s' and seconds.isdigit() and len(seconds) <= 9
+                and now - last['created'] < int(seconds) + 60):
+            defer(store, account_id, now, int(seconds), 'telegram_wait')
+    if mode == 'wait':
+        restrict(store, account_id, now)
+    store.set('monitor_enabled_at', math.ceil(now))
+    store.set('active', True)
+    return blocked(store, now) or 'enabled'

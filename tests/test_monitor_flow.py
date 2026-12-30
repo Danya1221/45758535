@@ -314,6 +314,46 @@ class MonitorFlowTests(unittest.IsolatedAsyncioTestCase):
                 await respect_polling_limit(request, self.bot, SendMessage(chat_id=55, text='test'))
         self.assertEqual(request.await_count, 3)
 
+    async def test_one_time_recovery_waits_for_clearance_and_never_undoes_subsequent_pause(self):
+        self.store.set('active', False)
+        stamp = int(time.time()) - 30
+        request = f'wait:{stamp}'
+        self.assertEqual(reply_guard.recover_legacy_pause(self.store, 77, request, time.time()), 'restricted')
+        await self.client._dispatch_update(self.update(number=44))
+        self.client.send_message.assert_not_awaited()
+        await self.feed('/pause')
+        self.assertFalse(reply_guard.recover_legacy_pause(self.store, 77, request, time.time()))
+        self.assertFalse(self.store.get('active'))
+
+    async def test_confirmed_legacy_recovery_checks_account_and_rejects_stale_requests(self):
+        self.store.set('active', False)
+        stamp = int(time.time())
+        recover = reply_guard.recover_legacy_pause
+        self.assertFalse(recover(self.store, 77, f'confirmed:{stamp - 601}', stamp))
+        self.assertEqual(recover(self.store, 78, f'confirmed:{stamp - 90}', stamp), 'skipped')
+        self.assertFalse(self.store.get('active'))
+        self.assertEqual(recover(self.store, 77, f'confirmed:{stamp - 30}', stamp), 'enabled')
+        await self.client._dispatch_update(self.update(number=52))
+        self.client.send_message.assert_awaited_once()
+        await self.feed('/pause')
+        self.assertEqual(recover(self.store, 77, f'confirmed:{stamp - 1}', stamp), 'skipped')
+        self.assertFalse(self.store.get('active'))
+
+    async def test_legacy_recovery_cannot_clear_a_current_restriction(self):
+        self.store.set('active', False)
+        reply_guard.restrict(self.store, 77, 1000)
+        self.assertEqual(reply_guard.recover_legacy_pause(self.store, 77, 'confirmed:1001', 1050), 'skipped')
+        self.assertEqual(reply_guard.blocked(self.store, 1050), 'restricted')
+        self.assertFalse(self.store.get('active'))
+
+    async def test_legacy_recovery_preserves_unexpired_wait(self):
+        self.store.set('active', False)
+        self.store.reserve(-123, 44, 88, 's25', 120, now=1000)
+        self.store.finish(-123, 44, 'failed', 'flood_wait_3600s')
+        self.assertEqual(reply_guard.recover_legacy_pause(self.store, 77, 'confirmed:1001', 1050), 'telegram_wait')
+        self.assertEqual(reply_guard.blocked(self.store, 4649), 'telegram_wait')
+        self.assertFalse(reply_guard.blocked(self.store, 4650))
+
     def many_offers(self):
         products = [Product('Galaxy S25 Ultra 12/512 Black SM-S938B/DS', Decimal(69800 + index), None,
                             sku=f'OFFER{index}', country='🇨🇱') for index in range(120)]

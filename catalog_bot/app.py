@@ -47,7 +47,7 @@ from .account_roles import prepare_account_roles
 from .chat_cleanup import OwnerChatCleanup, OwnerIncomingMiddleware, OwnerOutgoingMiddleware
 
 log = logging.getLogger(__name__)
-RELEASE = '2026-12-30-reply-recovery'
+RELEASE = '2026-12-30-reply-recovery.1'
 WAIT_ERRORS = (FloodWaitError, errors.FloodPremiumWaitError, errors.SlowModeWaitError)
 TEMPORARY_ERRORS = (OSError, asyncio.TimeoutError, errors.ServerError, errors.TimedOutError)
 RECIPIENT_ERRORS = (errors.UserPrivacyRestrictedError, errors.UserIsBlockedError,
@@ -252,6 +252,8 @@ class Application:
         if self.group_directory.account_id != int(user.id):
             self.chat_query, self.chat_page = '', 0
         self.group_directory.bind(int(user.id))
+        recovered = reply_guard.recover_legacy_pause(
+            self.store, int(user.id), os.getenv('REPLY_RECOVERY_ONCE', ''), time.time())
         self.store.set('telegram_account_id', int(user.id))
         self.store.set('telegram_account_name', getattr(user, 'username', None) or getattr(user, 'first_name', None) or str(user.id))
         if self.price_sync and not self.separate_accounts:
@@ -261,6 +263,10 @@ class Application:
         log.warning('Reply account connected. Groups selected: %s. Catalog ready for quotes: %s',
                     bool(self.store.chats()), bool(self.store.quotable_products()))
         self.account_changed.set()
+        if recovered:
+            log.warning('Legacy reply recovery: %s', recovered)
+            if recovered != 'skipped':
+                await self.notify('Аккаунт ответов подключён. Ответы: ' + reply_guard.describe(self.store, time.time()))
         if not self.separate_accounts:
             self.price_schedule.mark_due()
             self.refresh_requested.set()
@@ -715,6 +721,7 @@ class Application:
                 return
             if sender.bot:
                 if reply_guard.observe_clearance(self.store, event, sender, time.time()):
+                    log.warning('Official account status received. Restriction cleared')
                     await self.notify('✅ @SpamBot подтвердил отсутствие ограничений. Ответы: '
                                       + reply_guard.describe(self.store, time.time()))
                 return
@@ -918,6 +925,7 @@ class Application:
             return
         account_id = self.store.get('telegram_account_id', 0)
         guard = reply_guard.state(self.store)
+        pause_at = self.store.get('owner_pause_at', 0)
         if 'restricted_at' in guard and not checked:
             await message.answer(reply_guard.describe(self.store, time.time()))
             return
@@ -941,7 +949,8 @@ class Application:
                     await message.answer('Не удалось включить получение сообщений Telegram. '
                                          f'Причина: {type(exc).__name__}. Повтори /run позже.')
                     return
-            if account_id != self.store.get('telegram_account_id', 0) or guard != reply_guard.state(self.store):
+            if (account_id != self.store.get('telegram_account_id', 0) or guard != reply_guard.state(self.store)
+                    or pause_at != self.store.get('owner_pause_at', 0)):
                 await message.answer('Состояние аккаунта изменилось. Проверь /status.')
                 return
             if checked and 'restricted_at' in guard:
@@ -1422,6 +1431,7 @@ class Application:
 
         @dp.message(Command('pause'))
         async def pause(message: Message):
+            self.store.set('owner_pause_at', time.time())
             self.store.set('active', False)
             await message.answer('⏸ Ответы выключены. Уже отправляемое сообщение может завершиться.', reply_markup=menu())
 
@@ -1653,6 +1663,7 @@ class Application:
             elif action == 'run':
                 await self.activate(message)
             elif action == 'pause':
+                self.store.set('owner_pause_at', time.time())
                 self.store.set('active', False)
                 await message.answer('⏸ Ответы выключены. Уже отправляемое сообщение может завершиться.', reply_markup=menu())
             elif action == 'chats_search':
