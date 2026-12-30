@@ -47,7 +47,7 @@ from .account_roles import prepare_account_roles
 from .chat_cleanup import OwnerChatCleanup, OwnerIncomingMiddleware, OwnerOutgoingMiddleware
 
 log = logging.getLogger(__name__)
-RELEASE = '2026-12-30-reply-recovery.3'
+RELEASE = '2026-12-30-reply-recovery.4'
 WAIT_ERRORS = (FloodWaitError, errors.FloodPremiumWaitError, errors.SlowModeWaitError)
 TEMPORARY_ERRORS = (OSError, asyncio.TimeoutError, errors.ServerError, errors.TimedOutError)
 RECIPIENT_ERRORS = (errors.UserPrivacyRestrictedError, errors.UserIsBlockedError,
@@ -280,17 +280,7 @@ class Application:
                 or not account_id or self.store.get('telegram_account_id') != account_id):
             return
         now = time.time()
-        data = reply_guard.state(self.store, account_id)
-        if not reply_guard.status_due(data, now):
-            return
-        # The confirmation must be strictly newer than the failure, even with
-        # second-resolution timestamps. Recheck account and pause after waiting.
-        await asyncio.sleep(max(0, data['restricted_at'] + 2 - now))
-        if (not self.store.get('active', False) or not self.account_available.is_set()
-                or self.store.get('telegram_account_id') != account_id
-                or data != reply_guard.state(self.store, account_id)):
-            return
-        attempt = reply_guard.begin_check(self.store, account_id, time.time())
+        attempt = reply_guard.begin_check(self.store, account_id, now)
         if attempt is None:
             return
         try:
@@ -332,7 +322,7 @@ class Application:
             except Exception as exc:
                 # A diagnostic failure must not stop monitoring, pricing or the owner UI.
                 log.warning('Account status check unavailable: %s', type(exc).__name__)
-            await asyncio.sleep(15)
+            await asyncio.sleep(1)
 
     async def price_account_ready(self, user):
         self.store.set('price_account_id', int(user.id))
@@ -1019,9 +1009,12 @@ class Application:
         account_id = self.store.get('telegram_account_id', 0)
         guard = reply_guard.state(self.store)
         pause_at = self.store.get('owner_pause_at', 0)
+        can_confirm = (checked and 'restricted_at' in guard
+                       and guard.get('status') not in {'conflict', 'limited', 'checking'}
+                       and time.time() >= reply_guard.earliest_clear(guard))
         if 'restricted_at' in guard and self.store.get('active', False):
             # A button press is not evidence that the sender restriction expired.
-            if not checked or guard.get('status') in {'conflict', 'limited', 'checking'}:
+            if not can_confirm:
                 current = (account_id, guard['restricted_at'], guard.get('status'))
                 last = self.last_run_notice
                 if not last or last[0] != current or time.monotonic() - last[1] >= 60:
@@ -1052,8 +1045,7 @@ class Application:
                     or pause_at != self.store.get('owner_pause_at', 0)):
                 await message.answer('Состояние аккаунта изменилось. Проверь /status.')
                 return
-            if (checked and 'restricted_at' in guard
-                    and guard.get('status') not in {'conflict', 'limited', 'checking'}):
+            if can_confirm:
                 reply_guard.clear_restriction(self.store, account_id, time.time())
             if not self.store.get('active', False):
                 # Telegram message dates have whole-second precision.

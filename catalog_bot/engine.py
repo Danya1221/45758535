@@ -159,5 +159,7 @@ class Engine:
                 self.store.finish(message.chat_id, message.message_id, 'uncertain', 'unexpected_send_error')
                 self.store.set('active', False)
                 return "uncertain"
+            if not direct:
+                reply_guard.delivery_confirmed(self.store, account_id)
             self.store.finish(message.chat_id, message.message_id, 'sent')
             return "clarify" if clarify else "sent"

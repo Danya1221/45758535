@@ -361,17 +361,20 @@ class MonitorFlowTests(unittest.IsolatedAsyncioTestCase):
         user = types.User(id=77)
         peer = types.User(id=100, username='SpamBot', bot=True, verified=True)
         self.client.get_entity = AsyncMock(return_value=peer)
-        with patch.dict('os.environ', {'REPLY_RECOVERY_ONCE': f'status:{now-5}'}), \
-                patch('catalog_bot.app.asyncio.sleep', new_callable=AsyncMock):
+        with patch.dict('os.environ', {'REPLY_RECOVERY_ONCE': f'status:{now-5}'}):
             await self.app.account_ready(user)
             await self.app.account_ready(user)
+        self.client.get_entity.assert_not_awaited()
+        with patch('catalog_bot.app.time.time', return_value=now+61):
+            await self.app.check_reply_status()
+            await self.app.check_reply_status()
         self.client.get_entity.assert_awaited_once_with('@SpamBot')
         self.client.send_message.assert_awaited_once_with(peer, '/start', parse_mode=None, link_preview=False)
         self.assertEqual(reply_guard.blocked(self.store, now + 50000), 'restricted')
 
     async def test_no_status_request_to_unverified_identity_or_during_wait(self):
         now = time.time()
-        reply_guard.restrict(self.store, 77, now - 20)
+        reply_guard.restrict(self.store, 77, now - 80)
         self.client.get_entity = AsyncMock(return_value=types.User(id=100, username='SpamBot', bot=True))
         await self.app.request_status_once(77)
         self.client.get_entity.return_value.verified = True
@@ -385,7 +388,13 @@ class MonitorFlowTests(unittest.IsolatedAsyncioTestCase):
         self.client.get_entity = AsyncMock(return_value=peer)
         self.client.send_message.side_effect = [errors.PeerFloodError(None), None]
         await self.client._dispatch_update(self.update(number=63))
-        with patch("catalog_bot.app.asyncio.sleep", new_callable=AsyncMock):
+        failed = reply_guard.state(self.store)['restricted_at']
+        with patch('catalog_bot.app.time.time', return_value=failed + 59.99):
+            await self.app.check_reply_status()
+            await self.feed('/run checked')
+            self.client.get_entity.assert_not_awaited()
+            self.assertEqual(reply_guard.blocked(self.store, time.time()), 'restricted')
+        with patch('catalog_bot.app.time.time', return_value=failed + 60):
             await asyncio.gather(self.app.check_reply_status(), self.app.check_reply_status())
         self.assertEqual(self.client.send_message.await_count, 2)
         self.client.send_message.assert_awaited_with(peer, '/start', parse_mode=None, link_preview=False)
@@ -400,7 +409,7 @@ class MonitorFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_pending_check_respects_pause_and_timed_wait(self):
         now = time.time()
-        reply_guard.restrict(self.store, 77, now - 20)
+        reply_guard.restrict(self.store, 77, now - 80)
         await self.feed('/pause')
         await self.app.check_reply_status()
         self.store.set('active', True)
@@ -411,10 +420,13 @@ class MonitorFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unknown_status_or_timeout_cannot_replay_or_enable_sending(self):
         now = time.time()
-        reply_guard.restrict(self.store, 77, now - 120)
+        reply_guard.restrict(self.store, 77, now - 180)
         reply_guard.begin_check(self.store, 77, now - 100)
         await self.app.check_reply_status()
-        self.assertEqual(reply_guard.state(self.store)['status'], 'unknown')
+        data = reply_guard.state(self.store)
+        self.assertEqual(data['status'], 'unknown')
+        self.assertFalse(reply_guard.status_due(data, data['status_at'] + 59))
+        self.assertTrue(reply_guard.status_due(data, data['status_at'] + 60))
         await self.app.check_reply_status()
         self.client.get_entity.assert_not_awaited()
         self.client.send_message.assert_not_awaited()

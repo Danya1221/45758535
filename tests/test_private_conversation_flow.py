@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from aiogram import Bot
 from telethon import events, types, errors
@@ -80,7 +80,7 @@ class PrivateConversationFlowTests(unittest.IsolatedAsyncioTestCase):
         return update
 
     async def test_only_direct_verified_clear_signal_resumes_after_restriction(self):
-        reply_guard.restrict(self.store, 77, time.time() - 10)
+        reply_guard.restrict(self.store, 77, time.time() - 65)
         wrong = self.clearance(number=400)
         wrong._entities[100].username = 'AnotherBot'
         unverified = self.clearance(number=401)
@@ -121,40 +121,83 @@ class PrivateConversationFlowTests(unittest.IsolatedAsyncioTestCase):
         self.app.conversations.notify.assert_awaited_once()
         self.assertEqual(self.store.hold_request_count(), 1)
 
-    async def test_repeated_rejection_after_seven_seconds_is_not_cleared_by_generic_status(self):
+    async def test_repeated_rejection_after_seven_seconds_needs_clearance_after_a_minute(self):
         now = int(time.time())
-        reply_guard.restrict(self.store, 77, now-60)
-        reply_guard.clear_restriction(self.store, 77, now-17)
-        reply_guard.restrict(self.store, 77, now-10)
-        reply_guard.begin_check(self.store, 77, now-5)
-        for number in (500, 501):
-            await self.client._dispatch_update(self.clearance(
-                text='Ваш аккаунт свободен от каких-либо ограничений.', number=number))
-        self.assertEqual(reply_guard.state(self.store)['status'], 'conflict')
+        reply_guard.restrict(self.store, 77, now-150)
+        reply_guard.clear_restriction(self.store, 77, now-70)
+        reply_guard.restrict(self.store, 77, now-63)
+        peer = types.User(id=100, username='SpamBot', bot=True, verified=True)
+        self.client.get_entity = AsyncMock(return_value=peer)
+        with patch('catalog_bot.app.time.time', return_value=now-4):
+            await self.client._dispatch_update(self.clearance(number=500))
+            await self.app.check_reply_status()
         self.assertIn('PeerFlood', self.app.status())
-        self.assertEqual(len(self.notices()), 1)
-        await self.app.check_reply_status()
-        await self.client._dispatch_update(self.update('s25 navy', group=True, number=44))
-        self.client.send_message.assert_not_awaited()
         self.client.get_entity.assert_not_awaited()
         self.assertEqual(reply_guard.blocked(self.store, now), 'restricted')
+        with patch('catalog_bot.app.time.time', return_value=now-3):
+            await self.app.check_reply_status()
+            await self.client._dispatch_update(self.update('s25 navy', group=True, number=44))
+            self.client.send_message.assert_awaited_once_with(peer, '/start', parse_mode=None, link_preview=False)
+        with patch('catalog_bot.app.time.time', return_value=now-2):
+            await self.client._dispatch_update(self.clearance(
+                text='Ваш аккаунт свободен от каких-либо ограничений.', number=501))
+        self.assertFalse(reply_guard.blocked(self.store, now))
+        self.assertEqual(reply_guard.blocked(self.store, now, now-3), 'before_enable')
+        self.assertIsNone(self.store.delivery(-123, 44))
+        await self.client._dispatch_update(self.update('s25 navy', group=True, number=45, sender=89))
+        self.assertEqual(self.store.delivery(-123, 45)['status'], 'sent')
+        self.assertEqual(self.client.send_message.await_count, 2)
+        self.assertFalse(reply_guard.state(self.store).get('rapid'))
 
-    async def test_confirmed_limit_then_clearance_honors_quiet_period_and_resumes(self):
+    async def test_existing_conflict_gets_fresh_check_on_upgrade_after_wait(self):
         now = int(time.time())
-        reply_guard.restrict(self.store, 77, now-60)
-        reply_guard.clear_restriction(self.store, 77, now-17)
-        reply_guard.restrict(self.store, 77, now-10)
-        reply_guard.begin_check(self.store, 77, now-5)
-        await self.client._dispatch_update(self.clearance(text='Ваш аккаунт ограничен до завтра', number=600))
+        self.store.set('reply_guard:77', dict(status='conflict', status_at=now-80, restricted_at=now-600,
+                                               asked_at=now-81, cleared_at=now-607, status_message_id=480))
+        peer = types.User(id=100, username='SpamBot', bot=True, verified=True)
+        self.client.get_entity = AsyncMock(return_value=peer)
+        await self.app.check_reply_status()
+        self.client.send_message.assert_awaited_once_with(peer, '/start', parse_mode=None, link_preview=False)
+        await self.client._dispatch_update(self.clearance(number=479))
+        self.assertEqual(reply_guard.blocked(self.store, now), 'restricted')
+        await self.client._dispatch_update(self.clearance(number=481))
+        self.assertFalse(reply_guard.blocked(self.store, time.time()))
+        await self.app.check_reply_status()
+        self.assertEqual(self.client.send_message.await_count, 1)
+
+    async def test_confirmed_limit_rechecked_with_backoff_no_duplicate_notice_then_resumes(self):
+        now = int(time.time())
+        reply_guard.restrict(self.store, 77, now-140)
+        reply_guard.begin_check(self.store, 77, now-80)
+        with patch('catalog_bot.app.time.time', return_value=now-79):
+            await self.client._dispatch_update(self.clearance(text='Ваш аккаунт ограничен до завтра', number=600))
         data = reply_guard.state(self.store)
         self.assertEqual(data['status'], 'limited')
-        self.assertFalse(reply_guard.status_due(data, now + 3600))
-        self.assertTrue(reply_guard.status_due(data, now + 12*3600+2))
+        self.assertFalse(reply_guard.status_due(data, now-20))
+        self.assertTrue(reply_guard.status_due(data, now-19))
+        reply_guard.begin_check(self.store, 77, now-19)
+        with patch('catalog_bot.app.time.time', return_value=now-18):
+            await self.client._dispatch_update(self.clearance(text='Ваш аккаунт ограничен до завтра', number=601))
+        data = reply_guard.state(self.store)
+        self.assertEqual(len(self.notices()), 1)
+        self.assertFalse(reply_guard.status_due(data, now+101))
+        self.assertTrue(reply_guard.status_due(data, now+102))
         await self.client._dispatch_update(self.clearance(number=599))
         self.assertEqual(reply_guard.blocked(self.store, now), 'restricted')
-        await self.client._dispatch_update(self.clearance(number=601))
+        await self.client._dispatch_update(self.clearance(number=602))
         self.assertEqual(reply_guard.blocked(self.store, now), '')
         self.client.send_message.assert_not_awaited()
+
+    async def test_sustained_immediate_rejections_back_off_and_honor_longer_wait(self):
+        for start in (1000, 1067):
+            reply_guard.restrict(self.store, 77, start)
+            self.assertTrue(reply_guard.status_due(reply_guard.state(self.store), start + 60))
+            reply_guard.clear_restriction(self.store, 77, start + 60)
+        reply_guard.restrict(self.store, 77, 1134)
+        self.assertEqual(reply_guard.status_deadline(reply_guard.state(self.store)), 1254)
+        reply_guard.defer(self.store, 77, 1135, 600, 'telegram_wait')
+        data = reply_guard.state(self.store)
+        self.assertFalse(reply_guard.status_due(data, 1734))
+        self.assertTrue(reply_guard.status_due(data, 1735))
 
     async def test_only_opted_in_direct_command_is_answered_and_group_hold_remains(self):
         reply_guard.restrict(self.store, 77, time.time() - 10)

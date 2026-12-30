@@ -25,46 +25,77 @@ def defer(store, account_id, now, seconds, kind):
         store.set(_key(account_id), data)
 
 
-# Bound status requests across incidents, concurrent handlers and restarts.
-STATUS_INTERVAL = 3600
-RECHECK_LIMITED = 12 * 3600
+# Telegram gives no deadline with PEER_FLOOD. Wait before consulting the
+# verified account report. A timer alone must never re-enable sending.
+STATUS_INTERVAL = 60
 RESPONSE_TIMEOUT = 90
+
+
+def _delay(exponent):
+    return min(3600, STATUS_INTERVAL * 2 ** min(6, max(0, exponent)))
 
 
 def restrict(store, account_id, now):
     data = state(store, account_id)
     if 'restricted_at' in data:
         return
-    data['restricted_at'] = now
+    # Back off if several fresh requests in a row are refused immediately
+    # after clearance. A confirmed delivery ends such a sequence.
+    rapid = 0
+    if 'cleared_at' in data and 0 <= now - data['cleared_at'] <= STATUS_INTERVAL:
+        rapid = min(7, data.get('rapid', 0) + 1)
+    data.update(restricted_at=now, rapid=rapid)
     store.set(_key(account_id), data)
 
 
+def delivery_confirmed(store, account_id):
+    data = state(store, account_id)
+    if data.get('rapid') and 'restricted_at' not in data:
+        data.pop('rapid')
+        store.set(_key(account_id), data)
+
+
+def earliest_clear(data):
+    return data['restricted_at'] + _delay(data.get('rapid', 0) - 1)
+
+
+def status_deadline(data):
+    # Older databases can contain a stuck 'conflict' or 'unknown'. They
+    # also need a fresh report, without a restart resetting the timer.
+    return max(earliest_clear(data), data.get('until', 0),
+               data.get('asked_at', 0) + STATUS_INTERVAL, data.get('retry_at', 0))
+
+
 def status_due(data, now):
-    if 'restricted_at' not in data or now < data.get('until', 0):
-        return False
-    if data.get('status') in {'conflict', 'unknown', 'checking'}:
-        return False
-    if data.get('status') == 'limited' and now < data['status_at'] + RECHECK_LIMITED:
-        return False
-    return 'asked_at' not in data or now >= data['asked_at'] + STATUS_INTERVAL
+    return ('restricted_at' in data and data.get('status') != 'checking'
+            and now >= status_deadline(data))
 
 
 def begin_check(store, account_id, now):
     data = state(store, account_id)
     if not status_due(data, now):
         return None
+    data['previous_status'] = data.get('status')
     data.update(asked_at=now, status='checking', status_at=now)
     store.set(_key(account_id), data)
     return data
+
+
+def _pending(store, account_id, data, result, now):
+    previous = data.pop('previous_status', data.get('status'))
+    if result != previous or data.get('status') == 'checking':
+        count = data.get('rechecks', 0) if result == previous else 0
+        data.update(retry_at=now + _delay(count), rechecks=min(6, count + 1))
+    data.update(status=result, status_at=now)
+    store.set(_key(account_id), data)
+    return result != previous
 
 
 def check_failed(store, account_id, attempt, now):
     data = state(store, account_id)
     if data.get('status') != 'checking' or data.get('asked_at') != attempt:
         return False
-    data.update(status='unknown', status_at=now)
-    store.set(_key(account_id), data)
-    return True
+    return _pending(store, account_id, data, 'unknown', now)
 
 
 def clock_label(stamp):
@@ -104,21 +135,17 @@ def describe(store, now):
         failed = clock_label(data['restricted_at'])
         reason = f'Telegram отклонил отправку в {failed} (PeerFlood). '
         status = data.get('status')
-        if status == 'conflict':
-            return (f"@SpamBot не видит общего ограничения ({clock_label(data['status_at'])}). "
-                    + reason + 'Новые обращения из групп остаются на паузе. Прайс и отложки работают.')
-        if status == 'limited':
-            due = max(data['status_at'] + RECHECK_LIMITED, data.get('until', 0))
-            return (f'@SpamBot подтвердил ограничение. Следующая проверка с {clock_label(due)}. '
-                    'После снятия ограничения бот возобновит обработку новых запросов.')
         if status == 'checking':
             return reason + 'Жду ответ от @SpamBot. Повторно нажимать «Включить» не нужно.'
+        due = status_deadline(data)
+        when = f' с {clock_label(math.ceil(due))}' if due > now else ' сейчас'
+        if status == 'limited':
+            return (f'@SpamBot подтвердил ограничение. Проверю снова{when}. '
+                    'После снятия ограничения ответы возобновятся автоматически.')
         if status == 'unknown':
-            return reason + 'Нет однозначного подтверждения от @SpamBot. Проверь диалог на аккаунте ответов.'
-        due = max(data.get('until', 0), data.get('asked_at', 0) + STATUS_INTERVAL)
-        when = f' с {clock_label(due)}' if due > now else ''
-        return (reason + f'Бот сам запросит статус у @SpamBot{when}. '
-                'После снятия ограничения старые запросы повторно не отправляются.')
+            return reason + f'Нет подтверждения от @SpamBot. Проверю снова{when}.'
+        return (reason + f'Проверю статус у @SpamBot{when}. '
+                'После снятия ограничения отвечу на новые запросы.')
     if now < data.get('until', 0):
         stamp = datetime.fromtimestamp(data['until'], ZoneInfo('Europe/Moscow')).strftime('%d.%m %H:%M:%S МСК')
         reason = 'Временный сбой связи' if data['kind'] == 'network_wait' else 'Лимит Telegram'
@@ -126,11 +153,14 @@ def describe(store, now):
     return 'включены'
 
 
-def clear_restriction(store, account_id, now):
+def clear_restriction(store, account_id, now, *, message_id=None):
     data = state(store, account_id)
     if 'restricted_at' in data:
-        for field in ('restricted_at', 'status', 'status_at', 'limited_at', 'direct_denied'):
+        for field in ('restricted_at', 'status', 'status_at', 'limited_at', 'direct_denied',
+                      'retry_at', 'rechecks', 'previous_status'):
             data.pop(field, None)
+        if message_id is not None:
+            data['status_message_id'] = message_id
         data['cleared_at'] = math.ceil(now)
         store.set(_key(account_id), data)
 
@@ -183,26 +213,19 @@ def observe_status(store, event, sender, now):
             or stamp < int(data.get('status_at', since))):
         return None
     text = ' '.join((event.raw_text or '').casefold().replace('’', "'").split())
-    previous = data.get('status')
     if text in _CLEAR:
-        last_clear = data.get('cleared_at')
-        # A second PEER_FLOOD shortly after an all-clear is stronger evidence
-        # than another identical generic response. Do not start a send loop.
-        conflict = (last_clear is not None and 0 <= since - last_clear <= STATUS_INTERVAL)
-        if conflict and 'limited_at' not in data:
-            result = 'conflict'
-        else:
-            clear_restriction(store, account_id, now)
-            return 'clear'
-    elif any(term in text for term in _LIMITED):
-        result = 'limited'
-        data['limited_at'] = now
-    else:
-        # A greeting, a menu or an appeal acknowledgement isn't a status.
-        return None
-    data.update(status=result, status_at=now, status_message_id=event.id)
-    store.set(_key(account_id), data)
-    return result if result != previous else None
+        # A report within the cooldown may predate the restriction. Always
+        # wait for a fresh report after the deadline, including on recurrence.
+        if now < earliest_clear(data) or stamp < int(earliest_clear(data)):
+            return None
+        clear_restriction(store, account_id, now, message_id=event.id)
+        return 'clear'
+    if any(term in text for term in _LIMITED):
+        data['status_message_id'] = event.id
+        if _pending(store, account_id, data, 'limited', now):
+            return 'limited'
+    # A greeting, a menu or an appeal acknowledgement isn't a status.
+    return None
 
 
 def recover_legacy_pause(store, account_id, request, now):
