@@ -27,7 +27,7 @@ REASONS = {
     'not_group': 'сообщение не из группы',
     'unselected': 'группа не выбрана для ответов',
     'paused': 'на момент обработки ответы были на паузе',
-    'restricted': 'Telegram ограничил отправку с аккаунта ответов. Проверь @SpamBot',
+    'restricted': 'при отправке автору группы Telegram вернул PeerFlood. Результат проверки @SpamBot в /status',
     'telegram_wait': 'действовал временный лимит Telegram. Срок ожидания виден в /status',
     'network_wait': 'ожидание после сбоя связи. Повторных отправок нет',
     'account_unavailable': 'аккаунт Telegram не был готов к получению сообщений',

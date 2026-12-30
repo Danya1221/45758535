@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from aiogram import Bot
-from telethon import events, types
+from telethon import events, types, errors
 
 from catalog_bot.app import Application, Config
 from catalog_bot import reply_guard
@@ -120,6 +120,84 @@ class PrivateConversationFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.store.get('active'))
         self.app.conversations.notify.assert_awaited_once()
         self.assertEqual(self.store.hold_request_count(), 1)
+
+    async def test_repeated_rejection_after_seven_seconds_is_not_cleared_by_generic_status(self):
+        now = int(time.time())
+        reply_guard.restrict(self.store, 77, now-60)
+        reply_guard.clear_restriction(self.store, 77, now-17)
+        reply_guard.restrict(self.store, 77, now-10)
+        reply_guard.begin_check(self.store, 77, now-5)
+        for number in (500, 501):
+            await self.client._dispatch_update(self.clearance(
+                text='Ваш аккаунт свободен от каких-либо ограничений.', number=number))
+        self.assertEqual(reply_guard.state(self.store)['status'], 'conflict')
+        self.assertIn('PeerFlood', self.app.status())
+        self.assertEqual(len(self.notices()), 1)
+        await self.app.check_reply_status()
+        await self.client._dispatch_update(self.update('s25 navy', group=True, number=44))
+        self.client.send_message.assert_not_awaited()
+        self.client.get_entity.assert_not_awaited()
+        self.assertEqual(reply_guard.blocked(self.store, now), 'restricted')
+
+    async def test_confirmed_limit_then_clearance_honors_quiet_period_and_resumes(self):
+        now = int(time.time())
+        reply_guard.restrict(self.store, 77, now-60)
+        reply_guard.clear_restriction(self.store, 77, now-17)
+        reply_guard.restrict(self.store, 77, now-10)
+        reply_guard.begin_check(self.store, 77, now-5)
+        await self.client._dispatch_update(self.clearance(text='Ваш аккаунт ограничен до завтра', number=600))
+        data = reply_guard.state(self.store)
+        self.assertEqual(data['status'], 'limited')
+        self.assertFalse(reply_guard.status_due(data, now + 3600))
+        self.assertTrue(reply_guard.status_due(data, now + 12*3600+2))
+        await self.client._dispatch_update(self.clearance(number=599))
+        self.assertEqual(reply_guard.blocked(self.store, now), 'restricted')
+        await self.client._dispatch_update(self.clearance(number=601))
+        self.assertEqual(reply_guard.blocked(self.store, now), '')
+        self.client.send_message.assert_not_awaited()
+
+    async def test_only_opted_in_direct_command_is_answered_and_group_hold_remains(self):
+        reply_guard.restrict(self.store, 77, time.time() - 10)
+        await self.client._dispatch_update(self.update('/price s25 navy', number=60))
+        self.client.send_message.assert_not_awaited()
+        self.store.set('private_price:77', True)
+        await self.client._dispatch_update(self.update('s25 navy', group=True, number=61))
+        await self.client._dispatch_update(self.update('s25 navy', number=62))
+        await self.client._dispatch_update(self.update('/price s25 navy', reply_to=400, number=63))
+        forwarded = self.update('/price s25 navy', number=64)
+        forwarded.message.fwd_from = types.MessageFwdHeader(date=datetime.now(timezone.utc))
+        await self.client._dispatch_update(forwarded)
+        self.client.send_message.assert_not_awaited()
+        incoming = self.update('/price s25 navy', number=65)
+        await self.client._dispatch_update(incoming)
+        await self.client._dispatch_update(incoming)
+        self.client.send_message.assert_awaited_once()
+        args = self.client.send_message.await_args
+        self.assertEqual(args.args[0].user_id, 88)
+        self.assertEqual(args.kwargs['reply_to'], 65)
+        self.assertIn('49 000 ₽', args.args[1])
+        self.assertEqual(reply_guard.blocked(self.store, time.time()), 'restricted')
+        self.assertEqual(self.store.latest_quote(77, 88)['sent_message_ids'], [900])
+
+    async def test_direct_command_flood_rejection_stops_subsequent_inbox_sends(self):
+        self.store.set('private_price:77', True)
+        self.client.send_message.side_effect = errors.PeerFloodError(None)
+        await self.client._dispatch_update(self.update('/price s25 navy', number=66))
+        await self.client._dispatch_update(self.update('/price s25 navy', sender=89, number=67))
+        self.client.send_message.assert_awaited_once()
+        self.assertTrue(reply_guard.state(self.store)['direct_denied'])
+        self.assertEqual(self.store.delivery(88, 66)['detail'], 'PeerFloodError')
+
+    async def test_private_commands_respect_timed_limit_exclusion_and_pause(self):
+        self.store.set('private_price:77', True)
+        self.store.set('active', False)
+        await self.client._dispatch_update(self.update('/price s25 navy', number=101))
+        self.store.set('active', True)
+        self.store.exclude_user(88, 'buyer', 'Buyer')
+        await self.client._dispatch_update(self.update('/price s25 navy', number=102))
+        reply_guard.defer(self.store, 77, time.time(), 100, 'telegram_wait')
+        await self.client._dispatch_update(self.update('/price s25 navy', number=103, sender=89))
+        self.client.send_message.assert_not_awaited()
 
     def notices(self):
         return [call for call in self.transport.calls if call.__api_method__ == 'sendMessage']

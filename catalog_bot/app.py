@@ -47,7 +47,7 @@ from .account_roles import prepare_account_roles
 from .chat_cleanup import OwnerChatCleanup, OwnerIncomingMiddleware, OwnerOutgoingMiddleware
 
 log = logging.getLogger(__name__)
-RELEASE = '2026-12-30-reply-recovery.2'
+RELEASE = '2026-12-30-reply-recovery.3'
 WAIT_ERRORS = (FloodWaitError, errors.FloodPremiumWaitError, errors.SlowModeWaitError)
 TEMPORARY_ERRORS = (OSError, asyncio.TimeoutError, errors.ServerError, errors.TimedOutError)
 RECIPIENT_ERRORS = (errors.UserPrivacyRestrictedError, errors.UserIsBlockedError,
@@ -228,6 +228,7 @@ class Application:
         self.chat_query = ''
         self.monitor_started_at = time.time()
         self.first_delivery_logged = False
+        self.last_run_notice = None
         self.first_refresh_logged = False
         self.updates_checked = False
         self.chat_signature = None
@@ -274,30 +275,64 @@ class Application:
             self.refresh_requested.set()
 
     async def request_status_once(self, account_id):
-        """One explicitly requested status check, with no retries, buttons or appeals."""
-        data = reply_guard.state(self.store, account_id)
+        """Check status without submitting appeals, pressing buttons or probing customers."""
+        if (not self.store.get('active', False) or not self.account_available.is_set()
+                or not account_id or self.store.get('telegram_account_id') != account_id):
+            return
         now = time.time()
-        if 'restricted_at' not in data or now < data.get('until', 0):
+        data = reply_guard.state(self.store, account_id)
+        if not reply_guard.status_due(data, now):
+            return
+        # The confirmation must be strictly newer than the failure, even with
+        # second-resolution timestamps. Recheck account and pause after waiting.
+        await asyncio.sleep(max(0, data['restricted_at'] + 2 - now))
+        if (not self.store.get('active', False) or not self.account_available.is_set()
+                or self.store.get('telegram_account_id') != account_id
+                or data != reply_guard.state(self.store, account_id)):
+            return
+        attempt = reply_guard.begin_check(self.store, account_id, time.time())
+        if attempt is None:
             return
         try:
-            # Telegram dates have second precision. The incoming confirmation
-            # must be strictly newer than the block recorded on disk.
-            await asyncio.sleep(max(0, data['restricted_at'] + 2 - now))
             peer = await asyncio.wait_for(self.client.get_entity('@SpamBot'), 10)
             if not isinstance(peer, types.User) or not reply_guard.official_status_bot(peer):
-                log.warning('Account status check skipped: identity unverified')
-                return
+                raise ValueError('Unverified status bot')
             if (not self.store.get('active', False) or not self.account_available.is_set()
                     or self.store.get('telegram_account_id') != account_id
-                    or reply_guard.state(self.store, account_id) != data):
+                    or reply_guard.state(self.store, account_id) != attempt):
+                reply_guard.check_failed(self.store, account_id, attempt['asked_at'], time.time())
                 return
             await asyncio.wait_for(self.client.send_message(peer, '/start', parse_mode=None, link_preview=False), 15)
-            log.warning('Single official account status request sent')
+            log.warning('Official account status requested once')
         except WAIT_ERRORS as exc:
             reply_guard.defer(self.store, account_id, time.time(), exc.seconds, 'telegram_wait')
-            log.warning('Account status request deferred by Telegram, no automatic retry')
+            reply_guard.check_failed(self.store, account_id, attempt['asked_at'], time.time())
+            log.warning('Account status request rate limited. No message replay')
         except (RPCError, OSError, asyncio.TimeoutError, ValueError, TypeError) as exc:
-            log.warning('Account status unknown: %s. No automatic retry', type(exc).__name__)
+            reply_guard.check_failed(self.store, account_id, attempt['asked_at'], time.time())
+            log.warning('Account status unknown: %s. No message replay', type(exc).__name__)
+
+    async def check_reply_status(self):
+        if not self.account_available.is_set() or not self.auth.ready or not self.store.get('active', False):
+            return
+        account_id = self.store.get('telegram_account_id')
+        data = reply_guard.state(self.store, account_id)
+        now = time.time()
+        if data.get('status') == 'checking' and now - data['asked_at'] >= reply_guard.RESPONSE_TIMEOUT:
+            if reply_guard.check_failed(self.store, account_id, data['asked_at'], now):
+                await self.notify(reply_guard.describe(self.store, now))
+        elif reply_guard.status_due(data, now):
+            await self.request_status_once(account_id)
+
+    async def reply_status_loop(self):
+        while True:
+            await self.account_available.wait()
+            try:
+                await self.check_reply_status()
+            except Exception as exc:
+                # A diagnostic failure must not stop monitoring, pricing or the owner UI.
+                log.warning('Account status check unavailable: %s', type(exc).__name__)
+            await asyncio.sleep(15)
 
     async def price_account_ready(self, user):
         self.store.set('price_account_id', int(user.id))
@@ -685,16 +720,16 @@ class Application:
                 await message.answer(f'✅ Аккаунт подключён. Telegram ID: {self.auth.user.id}. Авторизация сохранена для ответов.\n'
                                      'Ответы пока выключены. Настрой /markup, выбери /chats и проверь /test. Включить: /run.', reply_markup=menu())
 
-    async def send_reply(self, recipient_id: int, source_message_id: int, text: str):
-        # The source message ID belongs to the group. It must never be used
-        # as reply_to in a different dialog or as a fallback destination.
+    async def send_reply(self, recipient_id: int, source_message_id: int, text: str, *, direct=False):
+        # Only a buyer's own incoming command can be used as reply_to.
+        # A group post is never used as a fallback destination.
         if recipient_id <= 0:
             raise SendFailure('recipient_not_user', pause=False)
         if self.store.is_excluded(recipient_id):
             raise SendFailure('excluded', pause=False)
         account_id = self.store.get('telegram_account_id', 0)
         enabled_at = self.store.get('monitor_enabled_at', 0)
-        if reason := reply_guard.blocked(self.store, time.time()):
+        if reason := reply_guard.blocked(self.store, time.time(), direct=direct):
             raise SendFailure(reason, pause=False)
         try:
             recipient = await asyncio.wait_for(self.client.get_input_entity(types.PeerUser(recipient_id)), 10)
@@ -718,10 +753,11 @@ class Application:
                 if (not self.store.get('active', False) or not self.account_available.is_set()
                         or account_id != self.store.get('telegram_account_id', 0)
                         or enabled_at != self.store.get('monitor_enabled_at', 0)
-                        or reply_guard.blocked(self.store, time.time())):
+                        or reply_guard.blocked(self.store, time.time(), direct=direct)):
                     raise SendFailure(prefix + 'cancelled_before_send', pause=False)
+                options = {'reply_to': source_message_id} if direct else {}
                 sent = await asyncio.wait_for(self.client.send_message(recipient, part, parse_mode=None,
-                                                                       link_preview=False), timeout=30)
+                                                                       link_preview=False, **options), timeout=30)
                 sent_parts += 1
                 sent_id = getattr(sent, 'id', None)
                 if type(sent_id) is int:
@@ -748,27 +784,35 @@ class Application:
             if not isinstance(sender, types.User) or sender.id == self.store.get('telegram_account_id'):
                 return
             if sender.bot:
-                if reply_guard.observe_clearance(self.store, event, sender, time.time()):
-                    log.warning('Official account status received. Restriction cleared')
-                    await self.notify('✅ @SpamBot подтвердил отсутствие ограничений. Ответы: '
-                                      + reply_guard.describe(self.store, time.time()))
-                elif (reply_guard.official_status_bot(sender)
-                      and reply_guard.blocked(self.store, time.time()) == 'restricted'):
-                    body = ' '.join((event.raw_text or '').casefold().split())
-                    negative = any(term in body for term in (
-                        'your account is now limited', 'your account is currently limited',
-                        'your account will remain limited', 'your account has been limited',
-                        'ваш аккаунт ограничен', 'на ваш аккаунт наложены ограничения',
-                        'ограничения будут автоматически сняты', 'модераторы подтвердили',
-                    ))
-                    log.warning('Official account status: %s. Sending remains suspended',
-                                'restriction reported' if negative else 'clearance not confirmed')
+                result = reply_guard.observe_status(self.store, event, sender, time.time())
+                if result:
+                    log.warning('Official status result: %s. Group delivery: %s', result,
+                                reply_guard.blocked(self.store, time.time()) or 'enabled')
+                    if result == 'clear':
+                        self.first_delivery_logged = False
+                        await self.notify('✅ @SpamBot не видит ограничений. Ответы: '
+                                          + reply_guard.describe(self.store, time.time())
+                                          + ' Первая доставка будет отмечена отдельно.')
+                    else:
+                        await self.notify(reply_guard.describe(self.store, time.time()) + '\n' + self.direct_status())
                 return
             incoming = Incoming(event.chat_id, event.id, sender.id, event.raw_text or '', event.date.timestamp(),
                                 is_group=False, forwarded=bool(event.message.fwd_from))
             reply_header = event.message.reply_to
             reply_peer = getattr(reply_header, 'reply_to_peer_id', None)
             if reply_peer is not None and (not isinstance(reply_peer, types.PeerUser) or reply_peer.user_id != sender.id):
+                return
+            if (not reply_header and not event.message.via_bot_id and not event.message.edit_date
+                    and (incoming.text or '').strip().lower().startswith('/price ')
+                    and reply_guard.direct_enabled(self.store)):
+                result = await self.engine.process(incoming)
+                if result == 'clarify':
+                    await self.notify('Входящий запрос слишком широкий. Попросил уточнить модель.')
+                elif result == 'sent':
+                    log.warning('Private price request answered in the same dialog')
+                    await self.notify(f'✅ Цена по входящему запросу отправлена {user_tag(sender)}.', parse_mode='HTML')
+                elif result in {'failed', 'uncertain'}:
+                    await self.notify('Не удалось подтвердить ответ на входящий запрос. Подробности в /tail.')
                 return
             result = await self.conversations.process(incoming, sender, event.message.reply_to_msg_id,
                                                        quoted_text=getattr(reply_header, 'quote_text', None))
@@ -921,6 +965,15 @@ class Application:
         await message.answer(text, parse_mode=None, reply_markup=keyboard([
             [('🔄 Проверить ещё раз', f'why_chat:{chat_id}')], [('Меню', 'home')]]))
 
+    def direct_status(self):
+        if not reply_guard.direct_enabled(self.store):
+            return 'Входящие /price в личке выключены. Включить командой /inbox on.'
+        if reply_guard.state(self.store).get('direct_denied'):
+            return 'Telegram отклонил и прямой ответ покупателю. Входящие /price приостановлены.'
+        if not self.store.get('active', False):
+            return 'Входящие /price на паузе вместе с остальными ответами.'
+        return 'Покупатель может сам запросить цену в личке командой /price и названием модели. Выключить /inbox off.'
+
     def status(self) -> str:
         products = self.store.products()
         missed = self.store.uncertain_notices(self.store.get('telegram_account_id'))
@@ -955,7 +1008,8 @@ class Application:
                 'Куда отвечаем: в личку автору запроса, от подключённого аккаунта.\n'
                 f'Лимит: {self.config.max_per_minute} ответов в минуту.\n'
                 f'Задержка ответа: {self.config.reply_delay_seconds} сек.\n'
-                'В личке после цены: автоответов нет, об отложке уведомляется владелец.\n'
+                f'{self.direct_status()}\n'
+                'Отложки доступны в /holds.\n'
                 'Остаток не уменьшается при предложении товара.\n\n' +
                 format_policy(self.store.markup_policy()))
 
@@ -965,9 +1019,15 @@ class Application:
         account_id = self.store.get('telegram_account_id', 0)
         guard = reply_guard.state(self.store)
         pause_at = self.store.get('owner_pause_at', 0)
-        if 'restricted_at' in guard and not checked:
-            await message.answer(reply_guard.describe(self.store, time.time()))
-            return
+        if 'restricted_at' in guard and self.store.get('active', False):
+            # A button press is not evidence that the sender restriction expired.
+            if not checked or guard.get('status') in {'conflict', 'limited', 'checking'}:
+                current = (account_id, guard['restricted_at'], guard.get('status'))
+                last = self.last_run_notice
+                if not last or last[0] != current or time.monotonic() - last[1] >= 60:
+                    self.last_run_notice = (current, time.monotonic())
+                    await message.answer(reply_guard.describe(self.store, time.time()))
+                return
         if not self.store.source_enabled('own') and not self.store.source_enabled('price'):
             await message.answer('Все источники ответов выключены. Включи нужный: /sources.')
         elif not self.store.quotable_products() and not self.store.get('price_ready', True):
@@ -992,7 +1052,8 @@ class Application:
                     or pause_at != self.store.get('owner_pause_at', 0)):
                 await message.answer('Состояние аккаунта изменилось. Проверь /status.')
                 return
-            if checked and 'restricted_at' in guard:
+            if (checked and 'restricted_at' in guard
+                    and guard.get('status') not in {'conflict', 'limited', 'checking'}):
                 reply_guard.clear_restriction(self.store, account_id, time.time())
             if not self.store.get('active', False):
                 # Telegram message dates have whole-second precision.
@@ -1433,6 +1494,16 @@ class Application:
             await state.set_state(Inputs.catalog)
             await message.answer(CATALOG_PROMPT)
 
+        @dp.message(Command('inbox'))
+        async def inbox(message: Message):
+            if not await self.require_account(message):
+                return
+            account = self.store.get('telegram_account_id')
+            option = (message.text or '').partition(' ')[2].strip().lower()
+            if account and option in {'on', 'off'}:
+                self.store.set(f'private_price:{account}', option == 'on')
+            await message.answer(self.direct_status())
+
         @dp.message(Command('status'))
         async def status(message: Message):
             await message.answer(self.status(), reply_markup=menu())
@@ -1593,6 +1664,10 @@ class Application:
                 await callback.answer()
                 return
             action = callback.data or ''
+            if (action == 'run' and self.store.get('active', False)
+                    and reply_guard.blocked(self.store, time.time())):
+                await callback.answer(reply_guard.describe(self.store, time.time())[:195], show_alert=True)
+                return
             await callback.answer()
             message = callback.message
             if action == 'login':
@@ -1873,7 +1948,7 @@ async def run(config: Config):
         await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in [
             ('run', 'Старт ответов'), ('pause', 'Стоп ответов'), ('start', 'Меню'),
             ('price', 'Запросить прайс у поставщика'), ('uploadprice', 'Загрузить прайс вручную'),
-            ('sources', 'Источники для ответов'),
+            ('sources', 'Источники для ответов'), ('inbox', 'Запросы цены в личке'),
             ('mystock', 'Мои товары и остатки'),
             ('timer', 'Автообновление прайса'), ('changes', 'Изменения цен'),
             ('refresh', 'Обновить прайс из бота'), ('catalog', 'Загрузить список'), ('chats', 'Выбрать группы'),
@@ -1890,6 +1965,7 @@ async def run(config: Config):
         await app.notify(f'Бот запущен. Проверяю подключение аккаунтов. Статус в /status.\nОтветы: {mode}')
         tasks = [asyncio.create_task(app.dp.start_polling(bot, close_bot_session=False)),
                  asyncio.create_task(app.account_loop()), asyncio.create_task(app.price_account_loop()),
+                 asyncio.create_task(app.reply_status_loop()),
                  asyncio.create_task(cleaner.run(bot, send_daily_menu))]
         if app.price_sync:
             tasks.append(asyncio.create_task(app.price_loop()))

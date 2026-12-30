@@ -380,6 +380,69 @@ class MonitorFlowTests(unittest.IsolatedAsyncioTestCase):
         self.client.get_entity.assert_awaited_once()
         self.client.send_message.assert_not_awaited()
 
+    async def test_peer_flood_automatically_checks_once_and_survives_restart(self):
+        peer = types.User(id=100, username='SpamBot', bot=True, verified=True)
+        self.client.get_entity = AsyncMock(return_value=peer)
+        self.client.send_message.side_effect = [errors.PeerFloodError(None), None]
+        await self.client._dispatch_update(self.update(number=63))
+        with patch("catalog_bot.app.asyncio.sleep", new_callable=AsyncMock):
+            await asyncio.gather(self.app.check_reply_status(), self.app.check_reply_status())
+        self.assertEqual(self.client.send_message.await_count, 2)
+        self.client.send_message.assert_awaited_with(peer, '/start', parse_mode=None, link_preview=False)
+        self.assertEqual(reply_guard.state(self.store)['status'], 'checking')
+        self.store.close()
+        self.store = Store(Path(self.temp.name) / 'catalog.sqlite3')
+        self.app.store = self.store
+        await self.app.check_reply_status()
+        self.assertEqual(self.client.send_message.await_count, 2)
+        self.assertEqual(self.store.delivery(-123, 63)['status'], 'failed')
+        self.assertEqual(reply_guard.blocked(self.store, time.time()), 'restricted')
+
+    async def test_pending_check_respects_pause_and_timed_wait(self):
+        now = time.time()
+        reply_guard.restrict(self.store, 77, now - 20)
+        await self.feed('/pause')
+        await self.app.check_reply_status()
+        self.store.set('active', True)
+        reply_guard.defer(self.store, 77, now, 45, 'telegram_wait')
+        await self.app.check_reply_status()
+        self.client.get_entity.assert_not_awaited()
+        self.client.send_message.assert_not_awaited()
+
+    async def test_unknown_status_or_timeout_cannot_replay_or_enable_sending(self):
+        now = time.time()
+        reply_guard.restrict(self.store, 77, now - 120)
+        reply_guard.begin_check(self.store, 77, now - 100)
+        await self.app.check_reply_status()
+        self.assertEqual(reply_guard.state(self.store)['status'], 'unknown')
+        await self.app.check_reply_status()
+        self.client.get_entity.assert_not_awaited()
+        self.client.send_message.assert_not_awaited()
+        self.assertEqual(reply_guard.blocked(self.store, time.time()), 'restricted')
+
+    async def test_repeated_run_buttons_only_acknowledge_without_chat_spam(self):
+        reply_guard.restrict(self.store, 77, time.time() - 3)
+        message = Message(message_id=7, date=datetime.now(timezone.utc), chat=Chat(id=55, type='private'))
+        for i in range(3):
+            cb = CallbackQuery(id=str(i), from_user=User(id=55, is_bot=False, first_name='Owner'),
+                               chat_instance='group', message=message, data='run')
+            await self.app.dp.feed_update(self.bot, Update(update_id=800+i, callback_query=cb))
+        self.assertEqual([x.__api_method__ for x in self.transport.calls], ['answerCallbackQuery'] * 3)
+        self.assertTrue(all(x.show_alert and len(x.text) <= 200 for x in self.transport.calls))
+        await self.feed('/run')
+        await self.feed('/run')
+        self.assertEqual(len([x for x in self.transport.calls if x.__api_method__ == 'sendMessage']), 1)
+        self.client.send_message.assert_not_awaited()
+
+    async def test_only_owner_can_opt_into_direct_price_requests(self):
+        await self.feed('/inbox on', user_id=66)
+        self.assertFalse(reply_guard.direct_enabled(self.store))
+        await self.feed('/inbox on')
+        self.assertTrue(reply_guard.direct_enabled(self.store))
+        self.assertIn('/inbox off', self.texts()[-1])
+        await self.feed('/inbox off')
+        self.assertFalse(reply_guard.direct_enabled(self.store))
+
     def many_offers(self):
         products = [Product('Galaxy S25 Ultra 12/512 Black SM-S938B/DS', Decimal(69800 + index), None,
                             sku=f'OFFER{index}', country='🇨🇱') for index in range(120)]
